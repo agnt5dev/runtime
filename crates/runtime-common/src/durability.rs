@@ -273,6 +273,9 @@ pub fn supported_protocol_capabilities() -> Vec<String> {
     let mut capabilities = durability_protocol_capabilities();
     capabilities.push(engine_core::activation::PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY.to_string());
     capabilities.push(engine_core::activation::SERVER_SLOT_SCALING_V1_CAPABILITY.to_string());
+    // Supported whatever AGNT5_TOOL_POLICY_MODE says: it means only that this
+    // runtime has the two policy outcomes and CommitApprovalWait.
+    capabilities.push(engine_core::activation::TOOL_POLICY_V1_CAPABILITY.to_string());
     capabilities
 }
 
@@ -406,7 +409,9 @@ mod tests {
                 "write_quorum_below_majority",
             ]
         );
-        assert_eq!(supported_protocol_capabilities().len(), 4);
+        assert_eq!(supported_protocol_capabilities().len(), 5);
+        assert!(supported_protocol_capabilities()
+            .contains(&engine_core::activation::TOOL_POLICY_V1_CAPABILITY.to_string()));
         assert_eq!(durability_protocol_capabilities().len(), 2);
         assert!(supported_protocol_capabilities().contains(
             &engine_core::activation::PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY.to_string()

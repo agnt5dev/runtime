@@ -92,8 +92,9 @@ fn project_fired(record: &Record, existing: Option<&[u8]>) -> Vec<StoreOp> {
 
     let mut timer = load_or_default(&timer_id, record, existing);
 
-    // Idempotent: already fired
-    if timer.status == "fired" {
+    // Idempotent: already fired. A timer replaced or canceled before its
+    // fire was applied stays as it is: the fire raced the change and lost.
+    if matches!(timer.status.as_str(), "fired" | "canceled" | "replaced") {
         return vec![];
     }
 

@@ -1417,6 +1417,7 @@ mod tests {
                     ..Default::default()
                 },
                 issued_fence_token: b"fence-1".to_vec(),
+                verdict: Default::default(),
             },
         )
         .unwrap();
