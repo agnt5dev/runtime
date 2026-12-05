@@ -51,6 +51,13 @@ service EngineService {
   // and schedules the durable timer that may resume it.
   rpc SuspendActivation(SuspendActivationRequest) returns (SuspendActivationResponse);
 
+  // CommitApprovalWait makes a run wait for the approval requests its
+  // attempt got from BeginActivation. In one journal batch it writes the
+  // requests, the wait's announcement, a retryable failure for every other
+  // open attempt and the run's pause, which releases the run's lease. A
+  // repeated commit of the same requests replays the first.
+  rpc CommitApprovalWait(CommitApprovalWaitRequest) returns (CommitApprovalWaitResponse);
+
   // EventStream accepts a stream of ephemeral events (tokens, progress, logs)
   // from SDK workers. No journal persistence — real-time SSE delivery only.
   rpc EventStream(stream EventStreamMessage) returns (EventStreamAck);
@@ -123,6 +130,20 @@ service EngineService {
   rpc GetTimer(GetTimerRequest) returns (GetTimerResponse);
   rpc ListTimers(ListTimersRequest) returns (ListTimersResponse);
   rpc ListDueTimers(ListDueTimersRequest) returns (ListDueTimersResponse);
+
+  // --- Agent instance timers ---
+
+  // Set a timer on the calling run's own agent instance, under the run's
+  // lease. The runtime fixes the due time from its own clock. A retry of the
+  // same step answers the timer it first set, whatever its state now. Answers
+  // UNIMPLEMENTED while the runtime has instance timer keys off.
+  rpc SetInstanceTimer(SetInstanceTimerRequest) returns (InstanceTimer);
+
+  // Cancel a timer of the calling run's own instance by its key, whichever
+  // run set it, and answer once the cancel is decided. A retry of the same
+  // step answers the first outcome. Answers UNIMPLEMENTED while the runtime
+  // has instance timer keys off.
+  rpc CancelInstanceTimer(CancelInstanceTimerRequest) returns (CancelInstanceTimerResponse);
 
   // --- Jobs + Batches ---
 
@@ -711,6 +732,80 @@ message ListDueTimersResponse {
   repeated Timer timers = 1;
 }
 
+// A timer on an agent instance, named by its key within the instance.
+message InstanceTimer {
+  string timer_id = 1;
+  string key = 2;
+  // pending, fired, taken, cancelled or replaced.
+  string state = 3;
+  // When it is due, by the runtime's clock, in nanoseconds since the epoch.
+  int64 due_at_ns = 4;
+  // The thread its event joins.
+  string thread_id = 5;
+  // The event's data, as JSON.
+  bytes content = 6;
+  int64 set_at_ns = 7;
+  // The run that set it.
+  string set_by_run_id = 8;
+  // The id of its waiting event, once it has fired.
+  string event_id = 9;
+  // The run that took its event, once taken.
+  string taken_by_run_id = 10;
+}
+
+message SetInstanceTimerRequest {
+  string project_id = 1;
+  // The calling run: a run of the instance the timer is set on.
+  string run_id = 2;
+  // The worker's lease authority for the run, as it stamps an appended
+  // record: worker_id, worker_session_id, lease_id, lease_attempt and
+  // dispatch_mode.
+  map<string, string> metadata = 3;
+  // The timer's key within the instance. Empty derives one from the step.
+  string key = 4;
+  // How long after the runtime accepts the request the timer is due.
+  int64 delay_ms = 5;
+  // The event's data, as JSON.
+  bytes content = 6;
+  // The setting step's stable key within the run. A retry of the step sends
+  // the same key and gets the same timer.
+  string step_key = 7;
+  // The thread the timer's event joins: the run's own.
+  string thread_id = 8;
+}
+
+message CancelInstanceTimerRequest {
+  string project_id = 1;
+  // The calling run: a run of the instance whose timer is cancelled.
+  string run_id = 2;
+  // The worker's lease authority, as for SetInstanceTimerRequest.
+  map<string, string> metadata = 3;
+  string key = 4;
+  // The cancelling step's stable key within the run.
+  string step_key = 5;
+}
+
+enum InstanceTimerCancelOutcome {
+  INSTANCE_TIMER_CANCEL_OUTCOME_UNSPECIFIED = 0;
+  // It was pending, and now never fires.
+  INSTANCE_TIMER_CANCEL_OUTCOME_CANCELLED_PENDING = 1;
+  // It had fired, and its waiting event is withdrawn.
+  INSTANCE_TIMER_CANCEL_OUTCOME_CANCELLED_FIRED = 2;
+  // A run already took its event; nothing changed.
+  INSTANCE_TIMER_CANCEL_OUTCOME_ALREADY_TAKEN = 3;
+  // It was already cancelled; nothing changed.
+  INSTANCE_TIMER_CANCEL_OUTCOME_ALREADY_CANCELLED = 4;
+  // No timer of the instance has had the key; nothing changed.
+  INSTANCE_TIMER_CANCEL_OUTCOME_NOT_FOUND = 5;
+}
+
+message CancelInstanceTimerResponse {
+  InstanceTimerCancelOutcome outcome = 1;
+  // The timer the key named, in its state after the cancel. Unset for
+  // NOT_FOUND.
+  InstanceTimer timer = 2;
+}
+
 // =============================================================================
 // Job Messages
 // =============================================================================
@@ -1142,6 +1237,13 @@ enum BeginActivationOutcome {
   BEGIN_ACTIVATION_OUTCOME_CONFLICT = 4;
   BEGIN_ACTIVATION_OUTCOME_CANCELLED = 5;
   BEGIN_ACTIVATION_OUTCOME_UNKNOWN_OUTCOME = 6;
+  // The runtime's tool policy holds the call for a person's approval. No
+  // started record is written, so the tool's code never runs. Workers that
+  // negotiated tool_policy_v1 commit the wait with CommitApprovalWait.
+  BEGIN_ACTIVATION_OUTCOME_APPROVAL_REQUIRED = 7;
+  // The runtime's tool policy refuses the call. No started record is
+  // written; the receipt's result is the call's result.
+  BEGIN_ACTIVATION_OUTCOME_DENIED = 8;
 }
 
 // ActivationRecoveryPolicy controls how interrupted or uncertain work settles.
@@ -1297,6 +1399,11 @@ message BeginActivationRequest {
   // to 256 bytes. Empty means absent. Never changes durable activation ownership
   // or logical identity; parent_activation_id remains authoritative.
   string display_parent_correlation_id = 15;
+  // Set by a worker whose tool policy path holds this TOOL call for
+  // approval: the runtime then requires approval whatever the agent's
+  // registration says, and refuses the begin on a run the policy doesn't
+  // decide.
+  bool requires_confirmation = 16;
 }
 
 // ActivationConflictReceipt describes deterministic-key reuse with new semantics.
@@ -1323,6 +1430,20 @@ message ActivationUnknownOutcomeReceipt {
   uint64 accepted_journal_offset = 3;
 }
 
+// ActivationApprovalReceipt names the approval request a call is held for.
+// The id is derived from the activation and its input digest, so a retry or a
+// failover reaches the same request.
+message ActivationApprovalReceipt {
+  string request_id = 1;
+}
+
+// ActivationPolicyReceipt carries a refused call's result: JSON the worker
+// returns as the tool's result, such as {"error":"rejected"}.
+message ActivationPolicyReceipt {
+  bytes result = 1;
+  string reason = 2;
+}
+
 // BeginActivationResponse carries the complete journal-authoritative decision.
 message BeginActivationResponse {
   BeginActivationOutcome outcome = 1;
@@ -1334,6 +1455,10 @@ message BeginActivationResponse {
   ActivationConflictReceipt conflict = 7;
   ActivationWaitReceipt wait = 8;
   ActivationUnknownOutcomeReceipt unknown_outcome = 9;
+  // Set only for BEGIN_ACTIVATION_OUTCOME_APPROVAL_REQUIRED.
+  ActivationApprovalReceipt approval = 10;
+  // Set only for BEGIN_ACTIVATION_OUTCOME_DENIED.
+  ActivationPolicyReceipt policy = 11;
 }
 
 // CompleteActivationRequest commits one fenced logical completion.
@@ -1412,6 +1537,26 @@ message SuspendActivationResponse {
   uint32 attempt = 4;
   uint64 accepted_journal_offset = 5;
   string timer_id = 6;
+}
+
+// CommitApprovalWaitRequest names the approval requests one attempt got,
+// under the same run and lease authority its BeginActivation calls carried.
+message CommitApprovalWaitRequest {
+  string project_id = 1;
+  string run_id = 2;
+  string worker_session_id = 3;
+  bytes run_authority = 4;
+  bytes lease_authority = 5;
+  repeated string request_ids = 6;
+}
+
+// CommitApprovalWaitResponse acknowledges the wait. wait_id is derived from
+// the run and its sorted request ids; replayed is true when an earlier commit
+// of the same wait already stood.
+message CommitApprovalWaitResponse {
+  string wait_id = 1;
+  uint64 accepted_journal_offset = 2;
+  bool replayed = 3;
 }
 
 // EventStreamMessage carries a single ephemeral event from worker to engine.

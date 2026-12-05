@@ -55,6 +55,11 @@ pub const PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY: &str = "pull_completion_lifec
 /// A worker session that negotiated this capability may treat the optional
 /// `PollJobResponse.slot_scaling` field as authoritative slot feedback.
 pub const SERVER_SLOT_SCALING_V1_CAPABILITY: &str = "server_slot_scaling_v1";
+/// A worker session that negotiated this capability understands the tool
+/// policy's begin outcomes (`APPROVAL_REQUIRED`, `DENIED`) and
+/// `CommitApprovalWait`. It says nothing about whether a run is decided:
+/// that is the run's own `tool_policy` stamp.
+pub const TOOL_POLICY_V1_CAPABILITY: &str = "tool_policy_v1";
 /// Metadata marker value on every activation journal record.
 pub const DURABLE_ACTIVATION_V2_CAPABILITY: &str = "durable_activation_v2";
 pub const MAX_ACTIVATION_INLINE_BYTES: usize = 256 * 1024;
@@ -186,6 +191,10 @@ pub struct BeginActivationCommand {
     pub request: BeginActivationRequest,
     /// Opaque authority minted by the partition owner for a possible new attempt.
     pub issued_fence_token: Vec<u8>,
+    /// The tool policy's verdict, worked out by the caller. It applies only
+    /// where a begin would write a `started` record; `Allow` is today's
+    /// behavior.
+    pub verdict: crate::tool_policy::Verdict,
 }
 
 #[derive(Clone, Debug)]
@@ -227,6 +236,15 @@ pub struct BeginDecision {
     pub active_worker_session_id: Option<String>,
     pub conflict: Option<ActivationConflict>,
     pub failure: Option<ActivationFailedRecord>,
+    /// The tool policy's outcome, for `ApprovalRequired` and `Denied`.
+    pub policy: Option<PolicyOutcome>,
+}
+
+/// Why a begin wrote no `started` record under the tool policy.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PolicyOutcome {
+    ApprovalRequired { request_id: String },
+    Denied { result: Vec<u8>, reason: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -277,6 +295,9 @@ pub fn decide_begin(
     }
 
     let proposed = ActivationIdentity::from_begin(&command.request);
+    if let Some(held) = policy_hold(state, command, &proposed.activation_id) {
+        return Ok(held);
+    }
     let Some(state) = state else {
         let started = started_record(
             &command.request,
@@ -297,6 +318,7 @@ pub fn decide_begin(
                 active_worker_session_id: Some(command.request.worker_session_id.clone()),
                 conflict: None,
                 failure: None,
+                policy: None,
             }),
         });
     };
@@ -321,6 +343,7 @@ pub fn decide_begin(
                         .to_string(),
                 }),
                 failure: None,
+                policy: None,
             }),
         });
     }
@@ -349,6 +372,7 @@ pub fn decide_begin(
                 active_worker_session_id: Some(state.current_attempt.worker_session_id.clone()),
                 conflict: None,
                 failure: None,
+                policy: None,
             }
         }
         ActivationStatus::RetryReady => {
@@ -379,6 +403,7 @@ pub fn decide_begin(
                     active_worker_session_id: Some(command.request.worker_session_id.clone()),
                     conflict: None,
                     failure: None,
+                    policy: None,
                 }),
             });
         }
@@ -395,6 +420,7 @@ pub fn decide_begin(
             active_worker_session_id: None,
             conflict: None,
             failure: None,
+            policy: None,
         },
         ActivationStatus::Suspended => BeginDecision {
             outcome: BeginActivationOutcome::Wait,
@@ -406,6 +432,7 @@ pub fn decide_begin(
             active_worker_session_id: Some(state.current_attempt.worker_session_id.clone()),
             conflict: None,
             failure: None,
+            policy: None,
         },
         ActivationStatus::Cancelled => BeginDecision {
             outcome: BeginActivationOutcome::Cancelled,
@@ -417,6 +444,7 @@ pub fn decide_begin(
             active_worker_session_id: None,
             conflict: None,
             failure: None,
+            policy: None,
         },
         ActivationStatus::UnknownOutcome | ActivationStatus::Failed => BeginDecision {
             outcome: BeginActivationOutcome::UnknownOutcome,
@@ -428,6 +456,7 @@ pub fn decide_begin(
             active_worker_session_id: None,
             conflict: None,
             failure: state.failure.clone(),
+            policy: None,
         },
         ActivationStatus::Unspecified => {
             return Err(ActivationError::IllegalTransition {
@@ -440,6 +469,61 @@ pub fn decide_begin(
     Ok(ActivationTransition {
         records: Vec::new(),
         decision: ActivationDecision::Begin(decision),
+    })
+}
+
+/// The tool policy's hold of a begin that would write a `started` record: no
+/// state yet, or a retry-ready attempt. Nothing is written; the service
+/// records the decision itself. Every other state is decided as today, so a
+/// replay, wait or conflict never consults the verdict.
+fn policy_hold(
+    state: Option<&ActivationState>,
+    command: &BeginActivationCommand,
+    activation_id: &str,
+) -> Option<ActivationTransition> {
+    use crate::tool_policy::Verdict;
+    let would_start = match state {
+        None => true,
+        Some(state) => {
+            state.identity.matches_begin(&command.request)
+                && state.status == ActivationStatus::RetryReady
+        }
+    };
+    if !would_start {
+        return None;
+    }
+    let (outcome, policy) = match &command.verdict {
+        Verdict::Allow => return None,
+        Verdict::RequireApproval { request_id } => (
+            BeginActivationOutcome::ApprovalRequired,
+            PolicyOutcome::ApprovalRequired {
+                request_id: request_id.clone(),
+            },
+        ),
+        Verdict::Denied { result, reason } => (
+            BeginActivationOutcome::Denied,
+            PolicyOutcome::Denied {
+                result: serde_json::to_vec(result).unwrap_or_default(),
+                reason: (*reason).to_string(),
+            },
+        ),
+    };
+    Some(ActivationTransition {
+        records: Vec::new(),
+        decision: ActivationDecision::Begin(BeginDecision {
+            outcome,
+            activation_id: activation_id.to_string(),
+            attempt: state
+                .map(|state| state.current_attempt.attempt)
+                .unwrap_or(0),
+            fence_token: Vec::new(),
+            accepted_offset: state.map(|state| state.accepted_offset),
+            replay_result: None,
+            active_worker_session_id: None,
+            conflict: None,
+            failure: None,
+            policy: Some(policy),
+        }),
     })
 }
 
@@ -728,6 +812,30 @@ pub fn lease_loss_failures(
         states,
         WORKER_LOST_ERROR_CODE,
         "the worker running this attempt stopped before it finished, and its lease expired",
+        timestamp_ns,
+    )
+}
+
+/// Error code on the failure written for a step still running when an
+/// operator stopped the agent instance that owns its run.
+pub const INSTANCE_STOPPED_ERROR_CODE: &str = "INSTANCE_STOPPED";
+
+/// Failures that settle every attempt still active when an instance's leader
+/// holds a run for an operator stop, appended in the hold's batch, before it.
+///
+/// The hold ends the attempt's lease, so those attempts can never complete,
+/// and the attempt that continues the run after the lift would wait on them.
+/// As for a lost lease, each failure is retryable with an unknown external
+/// outcome, so the activation's recovery policy decides what the next attempt
+/// does.
+pub fn stop_failures(
+    states: &[ActivationState],
+    timestamp_ns: i64,
+) -> Result<Vec<crate::types::Record>, ActivationError> {
+    open_attempt_failures(
+        states,
+        INSTANCE_STOPPED_ERROR_CODE,
+        "an operator stopped the agent instance while this attempt was running",
         timestamp_ns,
     )
 }
@@ -1845,6 +1953,7 @@ fn validate_started(started: &ActivationStartedRecord) -> Result<(), ActivationE
             .as_ref()
             .map(|value| serde_json::to_vec(value).unwrap_or_default())
             .unwrap_or_default(),
+        requires_confirmation: false,
     };
     validate_begin(&request)?;
     event_prefix(started.kind)?;
@@ -2166,9 +2275,66 @@ mod tests {
                 display_name: "load".to_string(),
                 input_data: br#"{"order_id":42}"#.to_vec(),
                 display_parent_correlation_id: String::new(),
+                requires_confirmation: false,
             },
             issued_fence_token: format!("fence-{worker}").into_bytes(),
+            verdict: Default::default(),
         }
+    }
+
+    // The tool policy holds only a begin that would start the call, writes
+    // nothing for it, and never touches a replay.
+    #[test]
+    fn a_policy_hold_writes_no_started_record() {
+        use crate::tool_policy::Verdict;
+        let mut held = begin("worker-a");
+        held.verdict = Verdict::RequireApproval {
+            request_id: "req-1".into(),
+        };
+        let transition = decide_begin(None, &held).unwrap();
+        assert!(transition.records.is_empty());
+        let ActivationDecision::Begin(decision) = transition.decision else {
+            panic!("begin decision expected");
+        };
+        assert_eq!(decision.outcome, BeginActivationOutcome::ApprovalRequired);
+        assert!(decision.fence_token.is_empty());
+        assert_eq!(
+            decision.policy,
+            Some(PolicyOutcome::ApprovalRequired {
+                request_id: "req-1".into()
+            })
+        );
+
+        let mut denied = begin("worker-a");
+        denied.verdict = Verdict::Denied {
+            result: crate::tool_policy::rejected_result(),
+            reason: "rejected",
+        };
+        let transition = decide_begin(None, &denied).unwrap();
+        assert!(transition.records.is_empty());
+        let ActivationDecision::Begin(decision) = transition.decision else {
+            panic!("begin decision expected");
+        };
+        assert_eq!(decision.outcome, BeginActivationOutcome::Denied);
+        assert_eq!(
+            decision.policy,
+            Some(PolicyOutcome::Denied {
+                result: br#"{"error":"rejected"}"#.to_vec(),
+                reason: "rejected".into()
+            })
+        );
+
+        // A completed call replays whatever the verdict says.
+        let started = decide_begin(None, &begin("worker-a")).unwrap();
+        let state = apply_transition(None, &started, 10);
+        let completed = decide_complete(&state, &complete(&state, b"done")).unwrap();
+        let state = apply_transition(Some(state), &completed, 11);
+        let replay = decide_begin(Some(&state), &held).unwrap();
+        let ActivationDecision::Begin(decision) = replay.decision else {
+            panic!("begin decision expected");
+        };
+        assert_eq!(decision.outcome, BeginActivationOutcome::Replay);
+        assert_eq!(decision.policy, None);
     }
 
     fn apply_transition(

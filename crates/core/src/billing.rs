@@ -322,8 +322,10 @@ mod tests {
                     display_name: "load".to_string(),
                     input_data: Vec::new(),
                     display_parent_correlation_id: String::new(),
+                    requires_confirmation: false,
                 },
                 issued_fence_token: b"fence-a".to_vec(),
+                verdict: Default::default(),
             },
         )
         .unwrap();

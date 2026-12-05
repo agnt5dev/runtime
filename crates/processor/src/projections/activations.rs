@@ -180,8 +180,10 @@ mod tests {
                 display_name: String::new(),
                 input_data: Vec::new(),
                 display_parent_correlation_id: String::new(),
+                requires_confirmation: false,
             },
             issued_fence_token: b"fence-1".to_vec(),
+            verdict: Default::default(),
         };
         let started = decide_begin(None, &begin).unwrap();
         let mut started_record = to_engine_record(&started.records[0], 1).unwrap();
@@ -290,8 +292,10 @@ mod tests {
                 display_name: String::new(),
                 input_data: Vec::new(),
                 display_parent_correlation_id: String::new(),
+                requires_confirmation: false,
             },
             issued_fence_token: b"fence-1".to_vec(),
+            verdict: Default::default(),
         };
         let started = decide_begin(None, &begin).unwrap();
         let mut started_record = to_engine_record(&started.records[0], 1).unwrap();
@@ -371,8 +375,10 @@ mod tests {
                 display_name: String::new(),
                 input_data: Vec::new(),
                 display_parent_correlation_id: String::new(),
+                requires_confirmation: false,
             },
             issued_fence_token: b"fence-1".to_vec(),
+            verdict: Default::default(),
         };
         let started = decide_begin(None, &begin).unwrap();
         let mut started_record = to_engine_record(&started.records[0], 1).unwrap();
