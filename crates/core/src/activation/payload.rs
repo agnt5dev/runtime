@@ -140,6 +140,11 @@ pub struct ActivationFailedRecord {
     pub duration_ms: Option<i64>,
     #[serde(with = "evidence")]
     pub evidence: Vec<ActivationEvidence>,
+    /// What a failed model call billed, when the provider reported it.
+    /// Absent from failures written before it existed, and left out when
+    /// empty so those records encode as they always did.
+    #[serde(with = "usage", default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ActivationUsage>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

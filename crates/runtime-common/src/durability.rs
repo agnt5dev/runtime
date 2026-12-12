@@ -10,6 +10,9 @@ use serde::Serialize;
 pub const DURABILITY_PROFILE_ENV: &str = "AGNT5_DURABILITY_PROFILE";
 pub const BREAK_GLASS_ACK_ENV: &str = "AGNT5_DURABILITY_BREAK_GLASS_ACK";
 pub const BREAK_GLASS_ACK_VALUE: &str = "I_ACKNOWLEDGE_DURABILITY_DEGRADATION";
+/// Release gate for pause results by reference: when on, the runtime offers
+/// workers `resume_state_by_reference_v1`. Default off.
+pub const PAUSE_BY_REFERENCE_ENABLED_ENV: &str = "AGNT5_RUNTIME_PAUSE_BY_REFERENCE_ENABLED";
 pub const DURABILITY_DEGRADED_REASONS: [&str; 4] = [
     "journal_fsync_disabled",
     "durability_storage_ephemeral",
@@ -65,6 +68,12 @@ impl DurabilityProfile {
 
 /// Prevent a production deployment marker from silently falling back to the
 /// development durability contract when profile wiring drifts.
+///
+/// The managed runtime's entry points (engine, coordinator, gateway) run this
+/// at startup, so it also refuses an unreadable
+/// `AGNT5_RUNTIME_PAUSE_BY_REFERENCE_ENABLED` instead of letting a typo leave
+/// the capability silently off. `server` runs no profile check; there an
+/// unreadable value just offers nothing.
 pub fn validate_environment_profile(
     environment: &str,
     profile: DurabilityProfile,
@@ -76,7 +85,7 @@ pub fn validate_environment_profile(
             "AGNT5_ENVIRONMENT=production requires {DURABILITY_PROFILE_ENV}=production or break-glass"
         ));
     }
-    Ok(())
+    pause_by_reference_flag().clone().map(|_| ())
 }
 
 /// Publish the active, startup-validated durability contract using only
@@ -270,10 +279,52 @@ pub fn durability_protocol_capabilities() -> Vec<String> {
 /// Every worker protocol capability this runtime negotiates: the durability
 /// set plus additive optimizations a worker may opt into.
 pub fn supported_protocol_capabilities() -> Vec<String> {
+    protocol_capabilities_offered(pause_by_reference_enabled())
+}
+
+fn protocol_capabilities_offered(pause_by_reference: bool) -> Vec<String> {
     let mut capabilities = durability_protocol_capabilities();
     capabilities.push(engine_core::activation::PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY.to_string());
     capabilities.push(engine_core::activation::SERVER_SLOT_SCALING_V1_CAPABILITY.to_string());
+    // Supported whatever AGNT5_TOOL_POLICY_MODE says: it means only that this
+    // runtime has the two policy outcomes and CommitApprovalWait.
+    capabilities.push(engine_core::activation::TOOL_POLICY_V1_CAPABILITY.to_string());
+    // The flag gates only the offer. Nothing the runtime serves to resume a
+    // paused run depends on it, so turning it off strands no run paused while
+    // it was on; later sessions just stop negotiating it.
+    if pause_by_reference {
+        capabilities
+            .push(engine_core::activation::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY.to_string());
+    }
     capabilities
+}
+
+/// Whether the runtime offers `resume_state_by_reference_v1`, read once per
+/// process. An unreadable value offers nothing here; the managed runtime's
+/// startup refuses it through [`validate_environment_profile`].
+pub fn pause_by_reference_enabled() -> bool {
+    matches!(pause_by_reference_flag(), Ok(true))
+}
+
+fn pause_by_reference_flag() -> &'static Result<bool, String> {
+    static FLAG: OnceLock<Result<bool, String>> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        parse_pause_by_reference_enabled(
+            std::env::var(PAUSE_BY_REFERENCE_ENABLED_ENV)
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn parse_pause_by_reference_enabled(value: Option<&str>) -> Result<bool, String> {
+    match value.unwrap_or("false").trim() {
+        "true" | "1" => Ok(true),
+        "false" | "0" | "" => Ok(false),
+        other => Err(format!(
+            "invalid {PAUSE_BY_REFERENCE_ENABLED_ENV}: {other} (expected true, false, 1 or 0)"
+        )),
+    }
 }
 
 fn is_ephemeral_data_path(path: &Path) -> bool {
@@ -406,12 +457,14 @@ mod tests {
                 "write_quorum_below_majority",
             ]
         );
-        assert_eq!(supported_protocol_capabilities().len(), 4);
+        assert_eq!(protocol_capabilities_offered(false).len(), 5);
+        assert!(protocol_capabilities_offered(false)
+            .contains(&engine_core::activation::TOOL_POLICY_V1_CAPABILITY.to_string()));
         assert_eq!(durability_protocol_capabilities().len(), 2);
-        assert!(supported_protocol_capabilities().contains(
+        assert!(protocol_capabilities_offered(false).contains(
             &engine_core::activation::PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY.to_string()
         ));
-        assert!(supported_protocol_capabilities()
+        assert!(protocol_capabilities_offered(false)
             .contains(&engine_core::activation::SERVER_SLOT_SCALING_V1_CAPABILITY.to_string()));
         assert!(!DurabilityProfile::Production
             .required_protocol_capabilities()
@@ -434,5 +487,48 @@ mod tests {
         assert!(
             validate_environment_profile("development", DurabilityProfile::Development).is_ok()
         );
+    }
+
+    #[test]
+    fn pause_by_reference_capability_is_offered_only_with_the_flag_on() {
+        let by_reference =
+            engine_core::activation::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY.to_string();
+        assert_eq!(by_reference, "resume_state_by_reference_v1");
+
+        let off = protocol_capabilities_offered(false);
+        assert!(!off.contains(&by_reference));
+        assert_eq!(off.len(), 5);
+
+        let on = protocol_capabilities_offered(true);
+        assert!(on.contains(&by_reference));
+        assert_eq!(on.len(), 6);
+        // The flag adds the offer and changes nothing else.
+        assert_eq!(&on[..5], &off[..]);
+
+        // Never a durability requirement: an old SDK that doesn't ask for it
+        // keeps today's pause.
+        for profile in [
+            DurabilityProfile::Development,
+            DurabilityProfile::Production,
+            DurabilityProfile::BreakGlass,
+        ] {
+            assert!(!profile
+                .required_protocol_capabilities()
+                .contains(&by_reference));
+        }
+    }
+
+    #[test]
+    fn pause_by_reference_flag_defaults_off_and_rejects_unknown_values() {
+        assert_eq!(parse_pause_by_reference_enabled(None), Ok(false));
+        assert_eq!(parse_pause_by_reference_enabled(Some("")), Ok(false));
+        assert_eq!(parse_pause_by_reference_enabled(Some("false")), Ok(false));
+        assert_eq!(parse_pause_by_reference_enabled(Some("0")), Ok(false));
+        assert_eq!(parse_pause_by_reference_enabled(Some("true")), Ok(true));
+        assert_eq!(parse_pause_by_reference_enabled(Some(" 1 ")), Ok(true));
+        for invalid in ["yes", "on", "TRUE", "enabled"] {
+            let error = parse_pause_by_reference_enabled(Some(invalid)).unwrap_err();
+            assert!(error.contains(PAUSE_BY_REFERENCE_ENABLED_ENV), "{error}");
+        }
     }
 }

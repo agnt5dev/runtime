@@ -69,6 +69,26 @@ fn component_route_config(component: &engine_proto::ComponentInfo) -> HashMap<St
     if let Some(max_attempts) = component.max_attempts {
         config.insert("max_attempts".into(), max_attempts.max(0).to_string());
     }
+    // The tool policy reads a tool's care from the registration, on whichever
+    // node the begin lands, so it travels with the route as gossip does.
+    if let Some(tools) = component
+        .definition
+        .as_deref()
+        .and_then(crate::tool_policy::confirmation_tools_route_config)
+    {
+        config.insert(
+            crate::tool_policy::ROUTE_CONFIG_CONFIRMATION_TOOLS.into(),
+            tools,
+        );
+    }
+    // The commit reads an agent's request expiry from its route, as it reads
+    // a tool's care.
+    if let Some(seconds) = crate::tool_policy::approval_expiry_route_config(&component.config) {
+        config.insert(
+            crate::tool_policy::ROUTE_CONFIG_APPROVAL_EXPIRY_S.into(),
+            seconds,
+        );
+    }
     config
 }
 
@@ -102,6 +122,53 @@ mod tests {
             routes[0].component_type,
             engine_proto::ComponentType::Scorer as i32
         );
+    }
+
+    #[test]
+    fn an_agents_confirmation_tools_ride_on_its_route() {
+        let agent = |definition: &str| engine_proto::ComponentInfo {
+            name: "pr-followup".into(),
+            component_type: engine_proto::ComponentType::Agent as i32,
+            definition: Some(definition.into()),
+            ..Default::default()
+        };
+        let key = crate::tool_policy::ROUTE_CONFIG_CONFIRMATION_TOOLS;
+        let routes = route_components_from_capabilities(
+            &[],
+            &[agent(
+                r#"{"tools":[{"name":"request_review","requires_confirmation":true},{"name":"read","requires_confirmation":false}]}"#,
+            )],
+        );
+        assert_eq!(
+            routes[0].config.get(key).map(String::as_str),
+            Some(r#"["request_review"]"#)
+        );
+        // An older worker's definition has no flag, so its route has no key.
+        let routes = route_components_from_capabilities(
+            &[],
+            &[agent(r#"{"tools":[{"name":"request_review"}]}"#)],
+        );
+        assert!(!routes[0].config.contains_key(key));
+    }
+
+    // PERM-87: an agent's own expiry travels with its route.
+    #[test]
+    fn an_agents_approval_expiry_rides_on_its_route() {
+        let agent = |config: &[(&str, &str)]| engine_proto::ComponentInfo {
+            name: "pr-followup".into(),
+            component_type: engine_proto::ComponentType::Agent as i32,
+            config: config
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        let key = crate::tool_policy::ROUTE_CONFIG_APPROVAL_EXPIRY_S;
+        let routes =
+            route_components_from_capabilities(&[], &[agent(&[("approval_expiry_s", "3600")])]);
+        assert_eq!(routes[0].config.get(key).map(String::as_str), Some("3600"));
+        let routes = route_components_from_capabilities(&[], &[agent(&[])]);
+        assert!(!routes[0].config.contains_key(key));
     }
 
     #[test]

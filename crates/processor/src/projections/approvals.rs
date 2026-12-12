@@ -7,6 +7,8 @@ use engine_core::types::Record;
 use engine_proto::Approval;
 use prost::Message;
 
+use engine_core::tool_policy::{is_tool_policy_payload, is_tool_policy_record};
+
 use crate::projections::StoreOp;
 
 const APPROVAL_REQUESTED: &str = "approval.requested";
@@ -15,18 +17,28 @@ const APPROVAL_RESOLVED: &str = "approval.resolved";
 /// Project a record into approval store ops.
 pub fn project(record: &Record, existing: Option<&[u8]>) -> Vec<StoreOp> {
     match record.event_type.as_str() {
-        APPROVAL_REQUESTED => project_requested(record),
+        APPROVAL_REQUESTED => project_requested(record, existing),
         APPROVAL_RESOLVED => project_resolved(record, existing),
         _ => vec![],
     }
 }
 
-fn project_requested(record: &Record) -> Vec<StoreOp> {
+fn project_requested(record: &Record, existing: Option<&[u8]>) -> Vec<StoreOp> {
     let meta = &record.metadata;
     let approval_id = match meta.get("approval_id") {
         Some(v) if !v.is_empty() => v.clone(),
         _ => return vec![],
     };
+    // A tool-policy request decides whether a tool runs. It is stored once,
+    // only from the runtime's own record, and nothing replaces it; a record
+    // that claims the kind in its payload alone is not the runtime's.
+    if existing
+        .and_then(|bytes| Approval::decode(bytes).ok())
+        .is_some_and(|approval| is_tool_policy_payload(&approval.payload))
+        || (!is_tool_policy_record(record) && claims_tool_policy(&record.data))
+    {
+        return vec![];
+    }
 
     let mut approval = Approval {
         approval_id: approval_id.clone(),
@@ -82,6 +94,16 @@ fn project_resolved(record: &Record, existing: Option<&[u8]>) -> Vec<StoreOp> {
         _ => return vec![],
     };
 
+    // A tool-policy request decides whether a tool runs, so only the
+    // runtime's own answer, which carries its kind, may settle it.
+    if existing
+        .and_then(|bytes| Approval::decode(bytes).ok())
+        .is_some_and(|approval| is_tool_policy_payload(&approval.payload))
+        && !is_tool_policy_record(record)
+    {
+        return vec![];
+    }
+
     let mut approval = existing
         .and_then(|bytes| Approval::decode(bytes).ok())
         .unwrap_or_else(|| Approval {
@@ -124,6 +146,14 @@ fn project_resolved(record: &Record, existing: Option<&[u8]>) -> Vec<StoreOp> {
     }]
 }
 
+/// Whether a requested record's payload says it is a tool-policy request.
+fn claims_tool_policy(data: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(data)
+        .ok()
+        .and_then(|data| serde_json::to_vec(data.get("payload")?).ok())
+        .is_some_and(|payload| is_tool_policy_payload(&payload))
+}
+
 fn ns_to_timestamp(ns: i64) -> prost_types::Timestamp {
     prost_types::Timestamp {
         seconds: ns / 1_000_000_000,
@@ -154,6 +184,29 @@ mod tests {
             data_checksum: None,
             data_compressed: false,
         }
+    }
+
+    #[test]
+    fn only_the_runtimes_answer_settles_a_tool_policy_request() {
+        let requested = runtime_request("req-1");
+        let StoreOp::PutApproval { data, .. } = &project(&requested, None)[0] else {
+            panic!("a request is stored");
+        };
+        let mut forged = HashMap::new();
+        forged.insert("approval_id".to_string(), "req-1".to_string());
+        forged.insert("decision".to_string(), "approved".to_string());
+        let forged_answer = make_record("approval.resolved", "{}", forged.clone());
+        assert!(project(&forged_answer, Some(data)).is_empty());
+
+        forged.insert("approval_kind".to_string(), "tool_policy".to_string());
+        let answer = make_record("approval.resolved", "{}", forged);
+        let StoreOp::PutApproval { data, .. } = &project(&answer, Some(data))[0] else {
+            panic!("the runtime's answer settles it");
+        };
+        assert_eq!(
+            Approval::decode(data.as_slice()).unwrap().status,
+            "approved"
+        );
     }
 
     #[test]
@@ -230,5 +283,75 @@ mod tests {
     fn non_approval_event_ignored() {
         let ops = project(&make_record("run.queued", "{}", HashMap::new()), None);
         assert!(ops.is_empty());
+    }
+
+    fn runtime_request(id: &str) -> Record {
+        let mut meta = HashMap::new();
+        meta.insert("approval_id".to_string(), id.to_string());
+        meta.insert(
+            engine_core::tool_policy::META_APPROVAL_KIND.to_string(),
+            engine_core::tool_policy::APPROVAL_KIND_TOOL_POLICY.to_string(),
+        );
+        make_record(
+            "approval.requested",
+            r#"{"payload":{"kind":"tool_policy","tool":"request_review"}}"#,
+            meta,
+        )
+    }
+
+    fn stored(ops: &[StoreOp]) -> Approval {
+        let StoreOp::PutApproval { data, .. } = &ops[0] else {
+            panic!("an approval is stored");
+        };
+        Approval::decode(data.as_slice()).unwrap()
+    }
+
+    // A worker's own approval.requested with a tool-policy request's id
+    // can't turn it into an ordinary approval, which a kind-less answer
+    // could then settle.
+    #[test]
+    fn a_tool_policy_request_is_never_replaced() {
+        let StoreOp::PutApproval { data, .. } = &project(&runtime_request("req-1"), None)[0] else {
+            panic!("a request is stored");
+        };
+        let mut meta = HashMap::new();
+        meta.insert("approval_id".to_string(), "req-1".to_string());
+        let worker_request = make_record("approval.requested", r#"{"payload":{}}"#, meta);
+        assert!(project(&worker_request, Some(data)).is_empty());
+        let mut answer = HashMap::new();
+        answer.insert("approval_id".to_string(), "req-1".to_string());
+        answer.insert("decision".to_string(), "approved".to_string());
+        assert!(project(&make_record("approval.resolved", "{}", answer), Some(data)).is_empty());
+    }
+
+    // Only the record's metadata makes it a tool-policy request; a worker
+    // record whose payload claims the kind is not stored at all.
+    #[test]
+    fn a_payload_alone_does_not_make_a_tool_policy_request() {
+        let mut meta = HashMap::new();
+        meta.insert("approval_id".to_string(), "req-1".to_string());
+        let claimed = make_record(
+            "approval.requested",
+            r#"{"payload":{"kind":"tool_policy"}}"#,
+            meta,
+        );
+        assert!(project(&claimed, None).is_empty());
+    }
+
+    // An answer written before any request leaves an ordinary row, which the
+    // runtime's request then replaces as pending.
+    #[test]
+    fn the_runtimes_request_replaces_an_earlier_ordinary_row() {
+        let mut answer = HashMap::new();
+        answer.insert("approval_id".to_string(), "req-1".to_string());
+        answer.insert("decision".to_string(), "approved".to_string());
+        let early = project(&make_record("approval.resolved", "{}", answer), None);
+        let StoreOp::PutApproval { data, .. } = &early[0] else {
+            panic!("an ordinary row is stored");
+        };
+        assert!(!is_tool_policy_payload(&stored(&early).payload));
+        let replaced = stored(&project(&runtime_request("req-1"), Some(data)));
+        assert_eq!(replaced.status, "pending");
+        assert!(is_tool_policy_payload(&replaced.payload));
     }
 }

@@ -270,6 +270,42 @@ impl<S: Segment> EngineBackend for InProcessEngine<S> {
         }
     }
 
+    async fn change_instance_state(
+        &self,
+        req: engine_proto::ChangeInstanceStateRequest,
+    ) -> DataplaneResult<engine_proto::ChangeInstanceStateResponse> {
+        Ok(self
+            .svc
+            .change_instance_state(runtime_authored_request(req))
+            .await
+            .map_err(grpc_err)?
+            .into_inner())
+    }
+
+    async fn read_instance_state(
+        &self,
+        req: engine_proto::ReadInstanceStateRequest,
+    ) -> DataplaneResult<engine_proto::ReadInstanceStateResponse> {
+        Ok(self
+            .svc
+            .read_instance_state(runtime_authored_request(req))
+            .await
+            .map_err(grpc_err)?
+            .into_inner())
+    }
+
+    async fn instance_state_history(
+        &self,
+        req: engine_proto::InstanceStateHistoryRequest,
+    ) -> DataplaneResult<engine_proto::InstanceStateHistoryResponse> {
+        Ok(self
+            .svc
+            .instance_state_history(runtime_authored_request(req))
+            .await
+            .map_err(grpc_err)?
+            .into_inner())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn put_entity_state(
         &self,

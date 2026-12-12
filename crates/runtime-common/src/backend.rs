@@ -323,6 +323,37 @@ pub trait EngineBackend: Send + Sync + 'static {
         version: i64,
     ) -> DataplaneResult<i64>;
 
+    // --- Agent instance state ---
+
+    /// Change an instance's state as the state API's caller. Routed to the
+    /// instance's partition; a conflict or refusal is an answer, not an error.
+    async fn change_instance_state(
+        &self,
+        _req: engine_proto::ChangeInstanceStateRequest,
+    ) -> DataplaneResult<engine_proto::ChangeInstanceStateResponse> {
+        Err(crate::error::DataplaneError::Grpc(
+            tonic::Status::unimplemented("agent instance state is unavailable on this backend"),
+        ))
+    }
+
+    async fn read_instance_state(
+        &self,
+        _req: engine_proto::ReadInstanceStateRequest,
+    ) -> DataplaneResult<engine_proto::ReadInstanceStateResponse> {
+        Err(crate::error::DataplaneError::Grpc(
+            tonic::Status::unimplemented("agent instance state is unavailable on this backend"),
+        ))
+    }
+
+    async fn instance_state_history(
+        &self,
+        _req: engine_proto::InstanceStateHistoryRequest,
+    ) -> DataplaneResult<engine_proto::InstanceStateHistoryResponse> {
+        Err(crate::error::DataplaneError::Grpc(
+            tonic::Status::unimplemented("agent instance state is unavailable on this backend"),
+        ))
+    }
+
     // --- Queries (materialized store + query lake) ---
 
     async fn query(

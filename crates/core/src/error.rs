@@ -150,6 +150,18 @@ pub enum EngineError {
     #[error("lease fence mismatch for run {run_id}: {reason}")]
     LeaseFenceMismatch { run_id: String, reason: String },
 
+    /// A model call's reservation would pass its run's cost cap. Decided at
+    /// append time by the authority index; nothing was written.
+    #[error(
+        "run {run_id} cost cap {cap_micros} micro-dollars: {spent_micros} spent, call reserves {reservation_micros}"
+    )]
+    RunCostCap {
+        run_id: String,
+        cap_micros: i64,
+        spent_micros: i64,
+        reservation_micros: i64,
+    },
+
     /// Storage backend error (RocksDB, S3, etc.).
     #[error("storage error: {0}")]
     Storage(String),

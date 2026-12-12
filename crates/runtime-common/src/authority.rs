@@ -1,11 +1,10 @@
 //! Verified request authority shared by runtime modules. Authentication remains in the ingress adapter.
 
-/// Which credential produced an `AuthContext`. Scope enforcement
-/// (`middleware::scope`) only gates `ApiKey` (Mode A) requests — service/user
-/// API keys carry the `run`/`entity`/`workflow`/`admin` vocabulary. Mode B
-/// (`Session`) is already authorised by the control plane (`/auth/check-access`)
-/// and Mode C (`Workload`) is enforced by `validate_workload_request`, so both
-/// pass scope enforcement untouched.
+/// Which credential produced an `AuthContext`. API keys carry
+/// `run`/`entity`/`workflow`/`admin` scopes. Sessions are authorized by the
+/// control plane, and workload scopes are enforced by the gateway's workload
+/// authentication. The gateway also enforces the effective project member role
+/// on session and user-key requests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CredentialKind {
     /// Only produced by `Default`; never emitted by a real auth path.
@@ -48,6 +47,10 @@ pub struct AuthContext {
     /// (Path B: latest active deployment in env).
     pub environment_id: String,
     pub scopes: Vec<String>,
+    /// Effective project role for a session or user key. Empty for credentials
+    /// with no project member, such as service keys and workload tokens.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub member_role: String,
     /// PropelAuth user ID when Mode B; for Mode A (user key), this is the
     /// user who owns the key. Empty for service keys.
     pub user_id: String,

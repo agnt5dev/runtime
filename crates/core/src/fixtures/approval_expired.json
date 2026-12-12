@@ -1,0 +1,15 @@
+{
+  "approval_id": "8a2d5f0c3e6b9d1a4c7f0e3b6d9a2c5f8e1b4d7a0c3f6e9b2d5a8c1f4e7b0d3a",
+  "decision": "expired",
+  "decided_by": "agnt5",
+  "channel": "expiry",
+  "actors": ["agnt5"],
+  "wait_id": "3f1c6a0e9b2d4c7a8e5f1b3d6a9c2e4f7b0d3a6c9e2f5b8d1a4c7e0f3b6d9a2c",
+  "instance": {
+    "agent": "pr-followup",
+    "key_kind": "user",
+    "key": "u_alex"
+  },
+  "run_id": "run-waiting-1",
+  "thread_id": "pr-42"
+}

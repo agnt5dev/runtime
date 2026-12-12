@@ -91,6 +91,37 @@ impl ProjectionCommitter for PostgresStorage {
 
         for mutation in commit.mutations() {
             match mutation {
+                ProjectionMutation::PutInstance { .. }
+                | ProjectionMutation::PutInstanceObligation { .. }
+                | ProjectionMutation::DeleteInstanceObligation { .. }
+                | ProjectionMutation::PutInboxItemContent { .. }
+                | ProjectionMutation::DeleteInboxItemContent { .. }
+                | ProjectionMutation::PutInstanceDeadLetter { .. }
+                | ProjectionMutation::DeleteInstanceDeadLetter { .. }
+                | ProjectionMutation::PutInstanceDeadLetterOp { .. }
+                | ProjectionMutation::PutInstanceResumeRequest { .. }
+                | ProjectionMutation::DeleteInstanceResumeRequest { .. }
+                | ProjectionMutation::PutInstancePrincipals { .. }
+                | ProjectionMutation::PutInstanceTimerKey { .. }
+                | ProjectionMutation::PutInstanceMessage { .. }
+                | ProjectionMutation::DeleteInstanceMessage { .. }
+                | ProjectionMutation::DeleteInstanceMessageMarker { .. }
+                | ProjectionMutation::PutInstanceTimerCancel { .. }
+                | ProjectionMutation::PutInstanceState { .. }
+                | ProjectionMutation::DeleteInstanceState { .. }
+                | ProjectionMutation::PutInstanceCron { .. }
+                | ProjectionMutation::PutInstanceCronSet { .. }
+                | ProjectionMutation::PutInstanceCronCancel { .. }
+                | ProjectionMutation::PutInstanceWaitingResumeRequest { .. }
+                | ProjectionMutation::PutInstanceWaitingCount { .. }
+                | ProjectionMutation::DeleteInstanceWaitingCount { .. }
+                | ProjectionMutation::DeleteInstanceWaitingResumeRequest { .. } => {
+                    // Always-on agent instances need the managed runtime;
+                    // the gateway refuses them here before any is written.
+                    return Err(EngineError::InvalidArgument(
+                        "this runtime does not support always-on agent instances".into(),
+                    ));
+                }
                 ProjectionMutation::PutRun(data) => {
                     sqlx::query(
                         r#"

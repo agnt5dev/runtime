@@ -169,6 +169,182 @@ pub enum ProjectionMutation {
     },
     /// Remove the terminal obligation after a run becomes terminal or suspended.
     DeleteTerminalObligation { partition_id: u32 },
+    /// Upsert an always-on agent instance's record.
+    PutInstance {
+        key: crate::instance::InstanceKey,
+        data: Vec<u8>,
+    },
+    /// Mark that the instance's leader must decide what it does next: it is
+    /// idle, not stopped, and has items waiting. Kept apart from terminal
+    /// obligations so the supervisor reads only instances.
+    PutInstanceObligation {
+        partition_id: u32,
+        key: crate::instance::InstanceKey,
+        data: Vec<u8>,
+    },
+    /// Clear the instance's obligation once nothing is left to decide.
+    DeleteInstanceObligation {
+        partition_id: u32,
+        key: crate::instance::InstanceKey,
+    },
+    /// Keep a waiting item's content beside its instance's record, so a long
+    /// idle instance wakes without reading trimmed journal from object storage.
+    PutInboxItemContent {
+        key: crate::instance::InstanceKey,
+        item_id: String,
+        data: Vec<u8>,
+    },
+    /// Drop an item's stored content once a run has taken it; the run's own
+    /// input carries it from then on.
+    DeleteInboxItemContent {
+        key: crate::instance::InstanceKey,
+        item_id: String,
+    },
+    /// Keep a dead-lettered event's entry beside its instance, by its event
+    /// id, with its place in the instance's queue (newest first) and its
+    /// place in its partition's retention index. The event's content stays
+    /// where its stored inbox item is.
+    PutInstanceDeadLetter {
+        partition_id: u32,
+        key: crate::instance::InstanceKey,
+        event_id: String,
+        order: u64,
+        expires_at_ms: i64,
+        data: Vec<u8>,
+    },
+    /// Remove a dead letter's entry and both its index keys, once it is
+    /// retried or discarded. Its stored inbox item is the caller's to keep or
+    /// delete.
+    DeleteInstanceDeadLetter {
+        partition_id: u32,
+        key: crate::instance::InstanceKey,
+        event_id: String,
+        order: u64,
+        expires_at_ms: i64,
+    },
+    /// Keep what the projection decided for a dead letter's retry or
+    /// discard, under the call's op id.
+    PutInstanceDeadLetterOp {
+        key: crate::instance::InstanceKey,
+        op_id: String,
+        data: Vec<u8>,
+    },
+    /// Keep the timer a key names within an instance: the key index a set or
+    /// cancel by key reads.
+    PutInstanceTimerKey {
+        key: crate::instance::InstanceKey,
+        timer_key: String,
+        data: Vec<u8>,
+    },
+    /// Keep a message's entry in its instance's history, at its journal
+    /// position, and the id that finds it. When it ended, it is also kept
+    /// in the instance's ended index, which retention reads oldest first.
+    PutInstanceMessage {
+        key: crate::instance::InstanceKey,
+        message_id: String,
+        order: u64,
+        data: Vec<u8>,
+        ended_at_ms: Option<i64>,
+        previous_ended_at_ms: Option<i64>,
+    },
+    /// Drop a message from its instance's history, leaving its id to answer
+    /// that it expired, and a marker by `dropped_at_ms` so it can be forgotten
+    /// once it has answered so for long enough.
+    DeleteInstanceMessage {
+        key: crate::instance::InstanceKey,
+        message_id: String,
+        order: u64,
+        ended_at_ms: Option<i64>,
+        dropped_at_ms: i64,
+    },
+    /// Forget a message dropped long enough ago: its id then answers as for
+    /// one never sent. With `id_in_use`, a kept message holds the id again,
+    /// so only the marker goes and the id stays.
+    DeleteInstanceMessageMarker {
+        key: crate::instance::InstanceKey,
+        message_id: String,
+        order: u64,
+        dropped_at_ms: i64,
+        id_in_use: bool,
+    },
+    /// Keep a cancel's result under its id, so its retry answers the same.
+    PutInstanceTimerCancel {
+        key: crate::instance::InstanceKey,
+        cancel_id: String,
+        data: Vec<u8>,
+    },
+    /// Keep a cron of an instance under its key: the cron index.
+    PutInstanceCron {
+        key: crate::instance::InstanceKey,
+        cron_key: String,
+        data: Vec<u8>,
+    },
+    /// Keep a cron set's result under its set id, so its retry answers the
+    /// same.
+    PutInstanceCronSet {
+        key: crate::instance::InstanceKey,
+        set_id: String,
+        data: Vec<u8>,
+    },
+    /// Keep a cron cancel's result under its cancel id.
+    PutInstanceCronCancel {
+        key: crate::instance::InstanceKey,
+        cancel_id: String,
+        data: Vec<u8>,
+    },
+    /// Keep one piece of an instance's state: its version, a value, a
+    /// change-log entry, or something kept for one of its runs.
+    PutInstanceState {
+        key: crate::instance::InstanceKey,
+        slot: crate::instance_state::InstanceStateSlot,
+        data: Vec<u8>,
+    },
+    /// Drop one piece of an instance's state.
+    DeleteInstanceState {
+        key: crate::instance::InstanceKey,
+        slot: crate::instance_state::InstanceStateSlot,
+    },
+    /// Keep a request to resume the instance's active run until its leader
+    /// applies it.
+    PutInstanceResumeRequest {
+        key: crate::instance::InstanceKey,
+        data: Vec<u8>,
+    },
+    /// Drop the resume request once applied, or once its run has ended.
+    DeleteInstanceResumeRequest { key: crate::instance::InstanceKey },
+    /// Keep an instance's principals beside its record: the whole list, as
+    /// its creation or its latest change set it.
+    PutInstancePrincipals {
+        key: crate::instance::InstanceKey,
+        data: Vec<u8>,
+    },
+    /// Keep a request to resume one of the instance's waiting runs until its
+    /// leader applies it. Kept per run, since several can each have one; the
+    /// active run's request is kept under the instance alone.
+    PutInstanceWaitingResumeRequest {
+        key: crate::instance::InstanceKey,
+        run_id: String,
+        data: Vec<u8>,
+    },
+    /// Drop a waiting run's resume request once applied, or once the run has
+    /// ended.
+    DeleteInstanceWaitingResumeRequest {
+        key: crate::instance::InstanceKey,
+        run_id: String,
+    },
+    /// Keep how many runs of the instance wait, under its partition, so the
+    /// partition's waiting runs can be counted without reading every
+    /// instance. Written only when the count changes.
+    PutInstanceWaitingCount {
+        partition_id: u32,
+        key: crate::instance::InstanceKey,
+        count: u64,
+    },
+    /// Drop the count once none of the instance's runs waits.
+    DeleteInstanceWaitingCount {
+        partition_id: u32,
+        key: crate::instance::InstanceKey,
+    },
     /// Upsert one step memoization value.
     PutStepMemo { step_key: String, data: Vec<u8> },
     /// Upsert one derived activation snapshot. Journal records remain authoritative.
@@ -740,6 +916,144 @@ impl<T: MaterializedStore + ?Sized> DispatchOutboxStore for T {
     }
 }
 
+/// The reads the instance supervisor makes on its partition. Stores without
+/// instances keep the refusing defaults.
+#[async_trait]
+pub trait InstanceSupervisorStore: Send + Sync {
+    /// Whether this store keeps instances at all. The supervisor doesn't run
+    /// where it doesn't.
+    fn supports_instances(&self) -> bool {
+        false
+    }
+
+    async fn scan_instance_obligations(
+        &self,
+        _partition_id: u32,
+        _limit: usize,
+        _start_after: Option<&crate::instance::InstanceKey>,
+    ) -> EngineResult<Vec<(crate::instance::InstanceKey, Vec<u8>)>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// How many runs wait on the partition's instances.
+    async fn count_waiting_runs(&self, _partition_id: u32) -> EngineResult<u64> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    async fn load_instance(
+        &self,
+        _key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    async fn load_inbox_item(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _item_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    async fn load_resume_request(
+        &self,
+        _key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// The instance's active run as projected, which a stop's hold is fenced
+    /// against.
+    async fn load_instance_run(
+        &self,
+        _project_id: &str,
+        _run_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// The pending resume request of one of the instance's waiting runs.
+    async fn load_waiting_resume_request(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _run_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+}
+
+#[async_trait]
+impl<T: MaterializedStore + ?Sized> InstanceSupervisorStore for T {
+    fn supports_instances(&self) -> bool {
+        true
+    }
+
+    async fn scan_instance_obligations(
+        &self,
+        partition_id: u32,
+        limit: usize,
+        start_after: Option<&crate::instance::InstanceKey>,
+    ) -> EngineResult<Vec<(crate::instance::InstanceKey, Vec<u8>)>> {
+        MaterializedStore::list_instance_obligations(self, partition_id, limit, start_after).await
+    }
+
+    async fn count_waiting_runs(&self, partition_id: u32) -> EngineResult<u64> {
+        MaterializedStore::count_instance_waiting_runs(self, partition_id).await
+    }
+
+    async fn load_instance(
+        &self,
+        key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance(self, key).await
+    }
+
+    async fn load_inbox_item(
+        &self,
+        key: &crate::instance::InstanceKey,
+        item_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_inbox_item_content(self, key, item_id).await
+    }
+
+    async fn load_resume_request(
+        &self,
+        key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance_resume_request(self, key).await
+    }
+
+    async fn load_instance_run(
+        &self,
+        project_id: &str,
+        run_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_run(self, project_id, run_id).await
+    }
+
+    async fn load_waiting_resume_request(
+        &self,
+        key: &crate::instance::InstanceKey,
+        run_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance_waiting_resume_request(self, key, run_id).await
+    }
+}
+
 /// Consumer-owned port for partition-scoped terminal-obligation recovery.
 #[async_trait]
 pub trait TerminalObligationStore: Send + Sync {
@@ -854,13 +1168,244 @@ impl<T: MaterializedStore + ?Sized> ArchiveOutboxStore for T {
 /// Consumer-owned port for timer scheduling scans.
 #[async_trait]
 pub trait TimerWorkStore: Send + Sync {
+    /// Every partition's due timers, oldest first.
     async fn scan_due_timers(&self, now_ns: i64, limit: usize) -> EngineResult<Vec<Vec<u8>>>;
+
+    /// One partition's due timers, oldest first, so its leader fires only its
+    /// own and another partition's backlog can't crowd them out. `None` when
+    /// the store keeps no per-partition index: single-partition stores, whose
+    /// global scan is that partition's.
+    async fn scan_due_timers_for_partition(
+        &self,
+        _partition_id: u32,
+        _now_ns: i64,
+        _limit: usize,
+    ) -> EngineResult<Option<Vec<Vec<u8>>>> {
+        Ok(None)
+    }
+
+    /// The timer a key names within an instance, for a set's answer.
+    async fn load_instance_timer_key(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _timer_key: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A cancel's recorded result, which the cancel call waits for.
+    async fn load_instance_timer_cancel(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _cancel_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A cron of an instance, by its key.
+    async fn load_instance_cron(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _cron_key: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// The instance's record, for the limits a send checks.
+    async fn load_instance_record(
+        &self,
+        _key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+    /// A message's entry in its instance's history: a send already recorded
+    /// is answered without checking the limits again.
+    async fn load_instance_message(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _message_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// Every cron of an instance, by key, cancelled ones included.
+    async fn load_instance_crons(
+        &self,
+        _key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Vec<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A cron set's recorded result, which the set call waits for.
+    async fn load_instance_cron_set(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _set_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A cron cancel's recorded result, which the cancel call waits for.
+    async fn load_instance_cron_cancel(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _cancel_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// One piece of an instance's state, which state calls read.
+    async fn load_instance_state(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _slot: &crate::instance_state::InstanceStateSlot,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// An approval request as projected, which a wait's expiry reads to
+    /// leave out the requests already answered.
+    async fn load_approval(
+        &self,
+        _project_id: &str,
+        _approval_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A range of an instance's state, at most `limit` entries.
+    async fn scan_instance_state(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _scan: &crate::instance_state::InstanceStateScan,
+        _limit: usize,
+    ) -> EngineResult<crate::instance_state::InstanceStateRows> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
 }
 
 #[async_trait]
 impl<T: MaterializedStore + ?Sized> TimerWorkStore for T {
     async fn scan_due_timers(&self, now_ns: i64, limit: usize) -> EngineResult<Vec<Vec<u8>>> {
         MaterializedStore::list_due_timers(self, now_ns, limit).await
+    }
+
+    async fn load_approval(
+        &self,
+        project_id: &str,
+        approval_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_approval(self, project_id, approval_id).await
+    }
+
+    async fn scan_due_timers_for_partition(
+        &self,
+        partition_id: u32,
+        now_ns: i64,
+        limit: usize,
+    ) -> EngineResult<Option<Vec<Vec<u8>>>> {
+        MaterializedStore::list_due_timers_for_partition(self, partition_id, now_ns, limit).await
+    }
+
+    async fn load_instance_timer_key(
+        &self,
+        key: &crate::instance::InstanceKey,
+        timer_key: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance_timer_key(self, key, timer_key).await
+    }
+
+    async fn load_instance_timer_cancel(
+        &self,
+        key: &crate::instance::InstanceKey,
+        cancel_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance_timer_cancel(self, key, cancel_id).await
+    }
+
+    async fn load_instance_state(
+        &self,
+        key: &crate::instance::InstanceKey,
+        slot: &crate::instance_state::InstanceStateSlot,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance_state(self, key, slot).await
+    }
+
+    async fn scan_instance_state(
+        &self,
+        key: &crate::instance::InstanceKey,
+        scan: &crate::instance_state::InstanceStateScan,
+        limit: usize,
+    ) -> EngineResult<crate::instance_state::InstanceStateRows> {
+        MaterializedStore::scan_instance_state(self, key, scan, limit).await
+    }
+
+    async fn load_instance_cron(
+        &self,
+        key: &crate::instance::InstanceKey,
+        cron_key: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance_cron(self, key, cron_key).await
+    }
+
+    async fn load_instance_crons(
+        &self,
+        key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Vec<Vec<u8>>> {
+        MaterializedStore::list_instance_crons(self, key).await
+    }
+
+    async fn load_instance_cron_set(
+        &self,
+        key: &crate::instance::InstanceKey,
+        set_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance_cron_set(self, key, set_id).await
+    }
+
+    async fn load_instance_cron_cancel(
+        &self,
+        key: &crate::instance::InstanceKey,
+        cancel_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance_cron_cancel(self, key, cancel_id).await
+    }
+
+    async fn load_instance_record(
+        &self,
+        key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance(self, key).await
+    }
+
+    async fn load_instance_message(
+        &self,
+        key: &crate::instance::InstanceKey,
+        message_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance_message(self, key, message_id).await
     }
 }
 
@@ -1384,6 +1929,208 @@ pub trait ProjectionStateReader: Send + Sync {
         project_id: &str,
         message_id: &str,
     ) -> EngineResult<Option<Vec<u8>>>;
+
+    /// Stores without instances refuse, as their projections do.
+    async fn load_projection_instance(
+        &self,
+        _key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// The timer a key names within an instance.
+    async fn load_projection_instance_timer_key(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _timer_key: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// Every key's entry in an instance's timer key index.
+    async fn list_projection_instance_timer_keys(
+        &self,
+        _key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Vec<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A message's entry in its instance's history.
+    async fn load_projection_instance_message(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _message_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// The journal positions of an instance's newest messages, newest first.
+    async fn load_projection_instance_message_orders(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _limit: usize,
+    ) -> EngineResult<Vec<u64>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// An instance's messages that ended at or before `until_ms`, the
+    /// earliest ended first: (ended at, position, message id).
+    async fn load_projection_instance_messages_ended(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _until_ms: i64,
+        _limit: usize,
+    ) -> EngineResult<Vec<(i64, u64, String)>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// An instance's dropped messages whose ids still answer that they
+    /// expired, dropped at or before `until_ms`, the earliest dropped first:
+    /// (dropped at, position, message id).
+    async fn load_projection_instance_message_markers(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _until_ms: i64,
+        _limit: usize,
+    ) -> EngineResult<Vec<(i64, u64, String)>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A cancel's recorded result.
+    async fn load_projection_instance_timer_cancel(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _cancel_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// One piece of an instance's state.
+    async fn load_projection_instance_state(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _slot: &crate::instance_state::InstanceStateSlot,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A range of an instance's state.
+    async fn scan_projection_instance_state(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _scan: &crate::instance_state::InstanceStateScan,
+        _limit: usize,
+    ) -> EngineResult<crate::instance_state::InstanceStateRows> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A cron of an instance, by its key.
+    async fn load_projection_instance_cron(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _cron_key: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// Every cron of an instance, by key, cancelled ones included.
+    async fn list_projection_instance_crons(
+        &self,
+        _key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Vec<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A cron set's recorded result.
+    async fn load_projection_instance_cron_set(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _set_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A cron cancel's recorded result.
+    async fn load_projection_instance_cron_cancel(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _cancel_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A waiting item's stored content.
+    async fn load_projection_inbox_item(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _item_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A dead letter's entry, by its event id.
+    async fn load_projection_instance_dead_letter(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _event_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A dead letter retry's or discard's recorded decision.
+    async fn load_projection_instance_dead_letter_op(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _op_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A run's timers, for a cancel that finds a follow-up set before timers
+    /// had keys.
+    async fn load_projection_run_timers(
+        &self,
+        _project_id: &str,
+        _run_id: &str,
+    ) -> EngineResult<Vec<Vec<u8>>> {
+        Err(crate::error::EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
 }
 
 #[async_trait]
@@ -1477,6 +2224,150 @@ impl<T: MaterializedStore + ?Sized> ProjectionStateReader for T {
     ) -> EngineResult<Option<Vec<u8>>> {
         MaterializedStore::get_message(self, project_id, message_id).await
     }
+
+    async fn load_projection_instance(
+        &self,
+        key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance(self, key).await
+    }
+
+    async fn load_projection_instance_timer_key(
+        &self,
+        key: &crate::instance::InstanceKey,
+        timer_key: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance_timer_key(self, key, timer_key).await
+    }
+
+    async fn list_projection_instance_timer_keys(
+        &self,
+        key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Vec<Vec<u8>>> {
+        MaterializedStore::list_instance_timer_keys(self, key).await
+    }
+
+    async fn load_projection_instance_timer_cancel(
+        &self,
+        key: &crate::instance::InstanceKey,
+        cancel_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance_timer_cancel(self, key, cancel_id).await
+    }
+
+    async fn load_projection_instance_state(
+        &self,
+        key: &crate::instance::InstanceKey,
+        slot: &crate::instance_state::InstanceStateSlot,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance_state(self, key, slot).await
+    }
+
+    async fn scan_projection_instance_state(
+        &self,
+        key: &crate::instance::InstanceKey,
+        scan: &crate::instance_state::InstanceStateScan,
+        limit: usize,
+    ) -> EngineResult<crate::instance_state::InstanceStateRows> {
+        MaterializedStore::scan_instance_state(self, key, scan, limit).await
+    }
+
+    async fn load_projection_instance_cron(
+        &self,
+        key: &crate::instance::InstanceKey,
+        cron_key: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance_cron(self, key, cron_key).await
+    }
+
+    async fn list_projection_instance_crons(
+        &self,
+        key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Vec<Vec<u8>>> {
+        MaterializedStore::list_instance_crons(self, key).await
+    }
+
+    async fn load_projection_instance_cron_set(
+        &self,
+        key: &crate::instance::InstanceKey,
+        set_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance_cron_set(self, key, set_id).await
+    }
+
+    async fn load_projection_instance_cron_cancel(
+        &self,
+        key: &crate::instance::InstanceKey,
+        cancel_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance_cron_cancel(self, key, cancel_id).await
+    }
+
+    async fn load_projection_instance_message(
+        &self,
+        key: &crate::instance::InstanceKey,
+        message_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance_message(self, key, message_id).await
+    }
+
+    async fn load_projection_instance_message_orders(
+        &self,
+        key: &crate::instance::InstanceKey,
+        limit: usize,
+    ) -> EngineResult<Vec<u64>> {
+        MaterializedStore::scan_instance_message_orders(self, key, limit).await
+    }
+
+    async fn load_projection_instance_messages_ended(
+        &self,
+        key: &crate::instance::InstanceKey,
+        until_ms: i64,
+        limit: usize,
+    ) -> EngineResult<Vec<(i64, u64, String)>> {
+        MaterializedStore::scan_instance_messages_ended(self, key, until_ms, limit).await
+    }
+
+    async fn load_projection_instance_message_markers(
+        &self,
+        key: &crate::instance::InstanceKey,
+        until_ms: i64,
+        limit: usize,
+    ) -> EngineResult<Vec<(i64, u64, String)>> {
+        MaterializedStore::scan_instance_message_markers(self, key, until_ms, limit).await
+    }
+
+    async fn load_projection_inbox_item(
+        &self,
+        key: &crate::instance::InstanceKey,
+        item_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_inbox_item_content(self, key, item_id).await
+    }
+
+    async fn load_projection_instance_dead_letter(
+        &self,
+        key: &crate::instance::InstanceKey,
+        event_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance_dead_letter(self, key, event_id).await
+    }
+
+    async fn load_projection_instance_dead_letter_op(
+        &self,
+        key: &crate::instance::InstanceKey,
+        op_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        MaterializedStore::get_instance_dead_letter_op(self, key, op_id).await
+    }
+
+    async fn load_projection_run_timers(
+        &self,
+        project_id: &str,
+        run_id: &str,
+    ) -> EngineResult<Vec<Vec<u8>>> {
+        MaterializedStore::list_timers_by_run(self, project_id, run_id).await
+    }
 }
 
 /// Processor checkpoint persistence used by startup, readiness, and rollback
@@ -1556,6 +2447,19 @@ impl<T: MaterializedStore + ?Sized> ProjectionCheckpointStore for T {
 /// User-facing run and event query port.
 #[async_trait]
 pub trait RunQueryStore: Send + Sync {
+    /// How many of a source run's native deliveries are still pending, up to
+    /// `limit`, or `None` when this store keeps no delivery projection. An
+    /// agent instance's messages all have its inbox as their source run, so
+    /// this is how many messages to one user wait to be delivered.
+    async fn pending_runtime_deliveries(
+        &self,
+        _project_id: &str,
+        _run_id: &str,
+        _limit: usize,
+    ) -> EngineResult<Option<usize>> {
+        Ok(None)
+    }
+
     /// One coherent, bounded hot projection cut for analytical queries.
     async fn capture_query_snapshot(
         &self,
@@ -1614,6 +2518,37 @@ pub trait RunQueryStore: Send + Sync {
 
 #[async_trait]
 impl<T: MaterializedStore + ?Sized> RunQueryStore for T {
+    async fn pending_runtime_deliveries(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        limit: usize,
+    ) -> EngineResult<Option<usize>> {
+        let mut pending = 0;
+        let mut cursor: Option<Vec<u8>> = None;
+        loop {
+            let page = match MaterializedStore::scan_runtime_deliveries(
+                self,
+                project_id,
+                run_id,
+                cursor.as_deref(),
+                256,
+            )
+            .await
+            {
+                Ok(page) => page,
+                // A store without the delivery projection, or a scope it
+                // can't index, reads as unknown rather than as empty.
+                Err(_) => return Ok(None),
+            };
+            pending += page.items.iter().filter(|work| !work.terminal).count();
+            if pending >= limit || page.next_cursor.is_none() {
+                return Ok(Some(pending.min(limit)));
+            }
+            cursor = page.next_cursor;
+        }
+    }
+
     async fn capture_query_snapshot(
         &self,
         project_id: &str,

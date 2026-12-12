@@ -6,7 +6,9 @@
 
 mod required_ports;
 
-pub use required_ports::{assert_required_storage_port_contract, RequiredStoragePorts};
+pub use required_ports::{
+    assert_agent_instances_unsupported, assert_required_storage_port_contract, RequiredStoragePorts,
+};
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -75,6 +77,7 @@ where
     activation_idempotency_contract(&create).await;
     activation_authority_contract(&create).await;
     activation_terminal_race_contract(&create).await;
+    run_spend_contract(&create).await;
     timer_generation_idempotency_contract(&create).await;
     resumable_tail_contract(&create).await;
     empty_journal_readiness_contract(&create).await;
@@ -87,6 +90,160 @@ where
     if capabilities.supports(StorageCapability::JournalEpochTransition) {
         epoch_transition_contract(&create).await;
     }
+}
+
+/// A model call's `started` record carrying a reservation of `micros`.
+fn reserved_model_call(run_id: &str, key: &str, micros: i64) -> Record {
+    use engine_core::run_spend::{encode_reservation, ReservationStamp, TokenPrices};
+    let project_id = "storage-conformance";
+    let mut started = to_engine_record(
+        &ActivationJournalRecord {
+            version: ACTIVATION_JOURNAL_VERSION,
+            event: Some(ActivationEvent::Started(ActivationStartedRecord {
+                project_id: project_id.to_string(),
+                run_id: run_id.to_string(),
+                parent_activation_id: String::new(),
+                activation_id: activation_id(
+                    project_id,
+                    run_id,
+                    "",
+                    ActivationKind::Model as i32,
+                    key,
+                ),
+                kind: ActivationKind::Model as i32,
+                stable_key: key.to_string(),
+                input_digest: vec![1; 32],
+                definition_digest: vec![2; 32],
+                recovery_policy: ActivationRecoveryPolicy::IdempotentRetry as i32,
+                attempt: 1,
+                fence_token: format!("{key}-fence").into_bytes(),
+                worker_session_id: "spend-worker".to_string(),
+                run_authority: b"run-authority".to_vec(),
+                lease_authority: b"lease-authority".to_vec(),
+                previous_attempt: 0,
+                name: String::new(),
+                decision: "execute".to_string(),
+                input_data: None,
+                display_parent_correlation_id: None,
+                child: None,
+            })),
+        },
+        1,
+    )
+    .expect("model call record");
+    started.metadata.insert(
+        engine_core::run_spend::META_SPEND_RESERVATION.to_string(),
+        encode_reservation(&ReservationStamp {
+            micros,
+            max_output_tokens: 1_000,
+            prices: TokenPrices {
+                input: 1_000_000,
+                output: 1_000_000,
+                cache_read: None,
+                cache_write: None,
+            },
+        }),
+    );
+    started
+}
+
+/// A run's cost cap is checked where a model call's reservation is written,
+/// against everything the run has booked and reserved, including calls
+/// earlier in the same batch. A refused reservation writes nothing.
+async fn run_spend_contract<F, G>(create: &F)
+where
+    F: Fn() -> (Arc<dyn Segment>, G),
+{
+    let (segment, _guard) = create();
+    let run_id = "spend-run";
+    let mut assignment = lease_assignment(run_id, "lease-1", 1, 60_000, "queue-offset-1");
+    assignment.metadata.insert(
+        engine_core::run_spend::RUN_COST_CAP_MICROS_META.to_string(),
+        "1000000".to_string(),
+    );
+    segment
+        .append_batch_with_outcome(&[assignment])
+        .await
+        .expect("required contract: capped assignment");
+    let assigned = segment
+        .load_run_lease_authority("storage-conformance", run_id)
+        .await
+        .unwrap()
+        .expect("required contract: assignment installs run lease authority");
+    assert_eq!(assigned.spend_cap_micros, Some(1_000_000));
+
+    segment
+        .append_batch_with_outcome(&[reserved_model_call(run_id, "lm/a", 600_000)])
+        .await
+        .expect("required contract: a reservation under the cap is written");
+    let reserved = segment
+        .load_run_lease_authority("storage-conformance", run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reserved.spend_open.len(), 1);
+    assert_eq!(reserved.spend_open[0].micros, 600_000);
+    assert_eq!(
+        reserved.updated_offset, assigned.updated_offset,
+        "required contract: spend never moves the lease's own offsets"
+    );
+
+    let tail = segment.tail_offset().await.unwrap();
+    assert!(matches!(
+        segment
+            .append_batch_with_outcome(&[reserved_model_call(run_id, "lm/b", 600_000)])
+            .await,
+        Err(EngineError::RunCostCap {
+            cap_micros: 1_000_000,
+            spent_micros: 600_000,
+            reservation_micros: 600_000,
+            ..
+        })
+    ));
+    // Two calls in one batch count each other: 400,000 fits exactly, the
+    // next 1 doesn't, and the whole batch is refused.
+    assert!(matches!(
+        segment
+            .append_batch_with_outcome(&[
+                reserved_model_call(run_id, "lm/c", 400_000),
+                reserved_model_call(run_id, "lm/d", 1),
+            ])
+            .await,
+        Err(EngineError::RunCostCap {
+            spent_micros: 1_000_000,
+            ..
+        })
+    ));
+    assert_eq!(
+        segment.tail_offset().await.unwrap(),
+        tail,
+        "required contract: a refused reservation writes nothing"
+    );
+    let unchanged = segment
+        .load_run_lease_authority("storage-conformance", run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.spend_open, reserved.spend_open);
+
+    // The lease's end books the call it left open at its reservation.
+    let paused = fenced_record(
+        run_id,
+        "workflow.paused",
+        &lease_fence(LeaseFenceKind::PullCompletion, "lease-1", 1),
+    );
+    segment
+        .append_batch_with_outcome(&[paused])
+        .await
+        .expect("required contract: release the capped lease");
+    let released = segment
+        .load_run_lease_authority("storage-conformance", run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(released.spend_open.is_empty());
+    assert_eq!(released.spend_booked_micros, 600_000);
+    assert_eq!(released.spend_cap_micros, Some(1_000_000));
 }
 
 async fn activation_terminal_race_contract<F, G>(create: &F)

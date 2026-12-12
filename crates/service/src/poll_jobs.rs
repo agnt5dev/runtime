@@ -22,6 +22,7 @@ use engine_core::storage_contract::{PendingRunCursor, PendingWorkStore, RunQuery
 use engine_core::traits::Segment;
 use engine_core::types::{Offset, Record, MAX_JOURNAL_RECORD_BYTES};
 use engine_core::workload_identity::ExternalWorkerIdentity;
+use engine_processor::run_state_machine::RUN_TIME_LIMIT_MS_META;
 use engine_proto::{
     ComponentRouteSpec, ComponentType, JobAssignment, ReportWorkerCapacityRequest, Run,
 };
@@ -42,6 +43,17 @@ use super::{
 use async_trait::async_trait;
 
 /// Upper bounds for lifecycle records carried inside one `CompleteJob`.
+/// How long a worker stays reserved for the run that must run alone it just
+/// took through a poll: long enough for this node to project the lease,
+/// after which the lease itself keeps other such runs away.
+const RUN_ALONE_WORKER_CLAIM_TTL: Duration = Duration::from_secs(5);
+
+/// Claim-registry key reserving a worker for one run that must run alone.
+/// Run claims are keyed by run ID, which never has this shape.
+fn run_alone_worker_claim_key(project_id: &str, worker_id: &str) -> String {
+    format!("run-alone-worker/{project_id}/{worker_id}")
+}
+
 pub(super) const MAX_COMPLETION_LIFECYCLE_RECORDS: usize = 32;
 pub(super) const MAX_COMPLETION_LIFECYCLE_BYTES: usize = 256 * 1024;
 /// A worker clock may run ahead of the runtime's; beyond this the record is
@@ -404,6 +416,10 @@ fn pull_dispatch_generation(run: &Run) -> String {
         .into_string()
 }
 
+/// The running time an instance run gets when nothing sets another: 30
+/// minutes held by workers, not counting time spent waiting.
+pub const DEFAULT_RUN_TIME_LIMIT_MS: i64 = 30 * 60 * 1_000;
+
 pub(super) struct PullAssignmentIdentity {
     pub(super) lease_id: String,
     pub(super) grant_id: String,
@@ -506,11 +522,34 @@ impl<S: Segment> EngineServiceImpl<S> {
         if run.priority != 0 {
             metadata.insert("priority".to_string(), run.priority.to_string());
         }
-        if let Ok(demand_key) = DemandKey::from_run(run) {
-            if let Some(route) = self.worker_session_component_route(session, &demand_key) {
-                if let Some(max_attempts) = route.config.get("max_attempts") {
-                    metadata.insert("max_attempts".to_string(), max_attempts.clone());
-                }
+        let route = DemandKey::from_run(run)
+            .ok()
+            .and_then(|demand_key| self.worker_session_component_route(session, &demand_key));
+        if let Some(max_attempts) = route
+            .as_ref()
+            .and_then(|route| route.config.get("max_attempts"))
+        {
+            metadata.insert("max_attempts".to_string(), max_attempts.clone());
+        }
+        // Every assignment restates the limit, so a start, a resume and a
+        // retry each pick up the value in force when they are dispatched.
+        // The cost cap likewise, but only where the runtime can price a call:
+        // a cap nothing can reserve against would refuse every model call.
+        if engine_core::instance_placement::is_instance_run_id(&run.run_id) {
+            metadata.insert(
+                RUN_TIME_LIMIT_MS_META.to_string(),
+                DEFAULT_RUN_TIME_LIMIT_MS.to_string(),
+            );
+            if self.model_prices.is_some() {
+                // The cap computed for the agent when its worker registered,
+                // else the $1 floor.
+                let cap = engine_core::run_spend::route_run_cap(
+                    route.as_ref().map(|route| &route.config),
+                );
+                metadata.insert(
+                    engine_core::run_spend::RUN_COST_CAP_MICROS_META.to_string(),
+                    cap.to_string(),
+                );
             }
         }
 
@@ -952,6 +991,10 @@ impl<S: Segment> EngineServiceImpl<S> {
         let component_type =
             component_type_from_run_label(&run.component_type).unwrap_or(ComponentType::Function);
         let mut metadata = run.metadata.clone();
+        // Why earlier attempts lost their lease and where this one may run
+        // are the runtime's own record. The worker has no use for them, and a
+        // worker that never sees them can't echo them back.
+        engine_processor::run_state_machine::strip_runtime_lease_loss_metadata(&mut metadata);
         if let Some(component_route) = component_route {
             for key in [
                 "max_attempts",
@@ -1476,10 +1519,62 @@ impl<S: Segment> EngineServiceImpl<S> {
                 );
                 continue;
             }
+            match self
+                .worker_busy_for_run_alone(&run, &session.worker_id, &[], &[], now_ms())
+                .await
+            {
+                Ok(false) => {}
+                Ok(true) => {
+                    tracing::debug!(
+                        run_id = %run.run_id,
+                        project_id = %session.project_id,
+                        worker_id = %session.worker_id,
+                        "PollJob: skipping run that must run alone on a busy worker"
+                    );
+                    continue;
+                }
+                // Running alone protects other runs from this one; a lease
+                // index that can't be read must not keep it from running.
+                Err(error) => tracing::warn!(
+                    run_id = %run.run_id,
+                    project_id = %session.project_id,
+                    worker_id = %session.worker_id,
+                    error = %error,
+                    "PollJob: could not check the worker for a run that must run alone; claiming"
+                ),
+            }
+            // The check above reads leases this node has projected, and two
+            // polls for one worker can both pass it before either lease
+            // shows. A worker takes one run that must run alone at a time, so
+            // such a run also reserves its worker here until its lease is
+            // projected. The reservation is this process's own: polls for the
+            // worker that reach another node aren't held back by it.
+            let must_run_alone = engine_processor::run_state_machine::must_run_alone(&run.metadata);
+            if must_run_alone
+                && !self.claim_registry.try_claim_replacing_expired(
+                    &run_alone_worker_claim_key(&session.project_id, &session.worker_id),
+                    &session.worker_id,
+                    RUN_ALONE_WORKER_CLAIM_TTL,
+                )
+            {
+                tracing::debug!(
+                    run_id = %run.run_id,
+                    project_id = %session.project_id,
+                    worker_id = %session.worker_id,
+                    "PollJob: worker is taking another run that must run alone"
+                );
+                continue;
+            }
             if !self
                 .claim_registry
                 .try_claim(&run.run_id, &session.worker_id, claim_timeout)
             {
+                if must_run_alone {
+                    self.claim_registry.release(&run_alone_worker_claim_key(
+                        &session.project_id,
+                        &session.worker_id,
+                    ));
+                }
                 continue;
             }
 

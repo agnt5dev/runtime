@@ -8,6 +8,10 @@ use std::{
 };
 
 pub const MAX_BODY_BYTES: usize = 512 * 1024;
+/// A `message` event's body may be larger: its text alone may take 512 KiB,
+/// and the envelope around it must still fit, so a message accepted at send
+/// is never rejected at an attempt.
+pub const MAX_MESSAGE_BODY_BYTES: usize = 576 * 1024;
 
 #[derive(Clone, Debug)]
 pub enum DestinationPolicy {
@@ -156,6 +160,17 @@ pub async fn send_once(
     body: Vec<u8>,
     signature: Signature<'_>,
 ) -> DeliveryResult {
+    send_once_within(url, policy, body, signature, MAX_BODY_BYTES).await
+}
+
+/// [`send_once`], with the body limited to `max_body_bytes`.
+pub async fn send_once_within(
+    url: &str,
+    policy: &DestinationPolicy,
+    body: Vec<u8>,
+    signature: Signature<'_>,
+    max_body_bytes: usize,
+) -> DeliveryResult {
     use DeliveryResult::*;
     let url = match validate_url(url, policy) {
         Ok(url) => url,
@@ -166,7 +181,7 @@ pub async fn send_once(
             }
         }
     };
-    if body.len() > MAX_BODY_BYTES {
+    if body.len() > max_body_bytes {
         return Rejected {
             status: None,
             reason: "delivery body exceeds limit",

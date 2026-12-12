@@ -27,6 +27,8 @@ type OutboxKey = (u32, u64, String, String);
 #[derive(Default)]
 struct State {
     outbox: BTreeMap<OutboxKey, Vec<u8>>,
+    /// Approvals by `(project_id, approval_id)`.
+    approvals: HashMap<(String, String), Vec<u8>>,
     runs: HashMap<(String, String), Vec<u8>>,
     /// Scheduled timers by `(fire_at_ns, project_id, timer_id)`.
     due_timers: BTreeMap<(i64, String, String), Vec<u8>>,
@@ -91,6 +93,14 @@ impl MemoryWorkStore {
             ),
             payload,
         );
+    }
+
+    pub(crate) fn put_approval(&self, project_id: &str, approval_id: &str, approval: Vec<u8>) {
+        self.state
+            .lock()
+            .unwrap()
+            .approvals
+            .insert((project_id.to_string(), approval_id.to_string()), approval);
     }
 
     pub(crate) fn put_run(&self, project_id: &str, run_id: &str, run: Vec<u8>) {
@@ -247,8 +257,34 @@ impl DispatchOutboxStore for MemoryWorkStore {
     }
 }
 
+/// Keeps no agent instances, like the open-source stores.
+#[async_trait]
+impl engine_core::storage_contract::InstanceSupervisorStore for MemoryWorkStore {
+    async fn load_instance_run(
+        &self,
+        project_id: &str,
+        run_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Ok(self.run(project_id, run_id))
+    }
+}
+
 #[async_trait]
 impl TimerWorkStore for MemoryWorkStore {
+    async fn load_approval(
+        &self,
+        project_id: &str,
+        approval_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .approvals
+            .get(&(project_id.to_string(), approval_id.to_string()))
+            .cloned())
+    }
+
     async fn scan_due_timers(&self, now_ns: i64, limit: usize) -> EngineResult<Vec<Vec<u8>>> {
         Ok(self
             .state

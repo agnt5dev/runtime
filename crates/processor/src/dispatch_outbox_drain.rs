@@ -976,13 +976,21 @@ async fn dispatch_entry<M: DispatchOutboxStore + ?Sized + 'static>(
             &status,
         );
         if let Err(error) = canceller.cancel_queued_run(cancelled).await {
+            // The run can never start, so nothing waits on this cancel. A
+            // cancel that keeps failing backs off rather than retrying on the
+            // short dispatch timer, which once logged several times a second.
+            let (failures, backoff) =
+                crate::retired_deployments::cancel_failed(&entry.project_id, &entry.run_id);
             warn!(
                 error = %error,
                 run_id = %entry.run_id,
+                failures,
+                retry_in_ms = backoff.as_millis() as u64,
                 "failed to cancel a queued run of a retired deployment; keeping row"
             );
-            return Some(retry_after());
+            return Some(Instant::now() + backoff);
         }
+        crate::retired_deployments::cancel_succeeded(&entry.project_id, &entry.run_id);
         crate::metrics::record_dispatch_outbox_guardrail(
             &record,
             entry.partition_id,
@@ -2835,6 +2843,77 @@ mod tests {
         assert_eq!(
             cancelled.metadata.get("cancel_reason").map(String::as_str),
             Some(crate::retired_deployments::DEPLOYMENT_RETIRED_REASON)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_cancel_of_a_retired_run_backs_off_and_keeps_the_row() {
+        let segment = Arc::new(MemorySegment::new(0));
+        let store = Arc::new(MemoryWorkStore::new());
+        let queued_ns = now_unix_ns() - 3_600 * 1_000_000_000;
+        let mut record = make_queued_record_with_timestamp("run-cancel-fails", 5, queued_ns);
+        record
+            .metadata
+            .insert("deployment_id".to_string(), "deploy-gone-2".to_string());
+        let request = crate::orchestrator::build_dispatch_request(&record);
+        let payload = encode_dispatch_outbox_payload(&request, &record).unwrap();
+        let run = Run {
+            project_id: "t1".to_string(),
+            run_id: "run-cancel-fails".to_string(),
+            status: "queued".to_string(),
+            metadata: record.metadata.clone(),
+            ..Default::default()
+        };
+        store.put_dispatch_intent(0, "t1", 5, "run-cancel-fails", payload);
+        store.put_run("t1", "run-cancel-fails", run.encode_to_vec());
+
+        let canceller = crate::retired_deployments::test_support::installed_recording_canceller();
+        canceller
+            .fail_runs
+            .lock()
+            .unwrap()
+            .push("run-cancel-fails".to_string());
+        crate::retired_deployments::test_support::mark_retired("t1", "deploy-gone-2", "terminated");
+
+        let (dispatch_tx, mut dispatch_rx) = mpsc::channel::<DispatchEnvelope>(8);
+        let cancel = CancellationToken::new();
+        let drainer = tokio::spawn(run_partition_dispatch_outbox_drainer(
+            0,
+            "node-test".to_string(),
+            store.clone(),
+            dispatch_tx,
+            segment.clone(),
+            None,
+            true_rx(),
+            true_rx(),
+            Arc::new(Notify::new()),
+            cancel.clone(),
+        ));
+        // On the 250 ms dispatch retry timer this window held about six
+        // attempts. Backing off from one second allows two at most.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        cancel.cancel();
+        drainer.await.unwrap();
+
+        let attempts = canceller
+            .failed_attempts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|run_id| *run_id == "run-cancel-fails")
+            .count();
+        assert!(
+            (1..=2).contains(&attempts),
+            "a failing cancel must back off, got {attempts} attempts"
+        );
+        assert_eq!(
+            store.dispatch_intents(0).len(),
+            1,
+            "the row stays until a cancel succeeds"
+        );
+        assert!(
+            dispatch_rx.try_recv().is_err(),
+            "a retired run must not be dispatched"
         );
     }
 

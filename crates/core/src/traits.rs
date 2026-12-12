@@ -1143,6 +1143,19 @@ pub trait MaterializedStore: Send + Sync + 'static {
         ))
     }
 
+    /// Whether a message event from `run` earlier than `offset` is still being
+    /// matched (OUT-135). One seek, however much other work is pending.
+    async fn message_match_pending_before(
+        &self,
+        _project_id: &str,
+        _run_id: &str,
+        _offset: u64,
+    ) -> EngineResult<bool> {
+        Err(EngineError::InvalidArgument(
+            "storage profile does not support runtime work".into(),
+        ))
+    }
+
     /// Retained native delivery snapshots for one source run, including terminal
     /// admission dispositions. This is a projection, not business completion.
     async fn scan_runtime_deliveries(
@@ -1259,6 +1272,18 @@ pub trait MaterializedStore: Send + Sync + 'static {
         run_id: &str,
     ) -> EngineResult<Vec<Vec<u8>>>;
     async fn list_due_timers(&self, now_ns: i64, limit: usize) -> EngineResult<Vec<Vec<u8>>>;
+
+    /// One partition's due timers, oldest first, or `None` when this store
+    /// keeps no per-partition due index (the caller then filters the global
+    /// one).
+    async fn list_due_timers_for_partition(
+        &self,
+        _partition_id: u32,
+        _now_ns: i64,
+        _limit: usize,
+    ) -> EngineResult<Option<Vec<Vec<u8>>>> {
+        Ok(None)
+    }
 
     // --- Jobs ---
 
@@ -1507,6 +1532,298 @@ pub trait MaterializedStore: Send + Sync + 'static {
 
     async fn get_batch(&self, project_id: &str, batch_id: &str) -> EngineResult<Option<Vec<u8>>>;
     async fn put_batch(&self, project_id: &str, batch_id: &str, data: &[u8]) -> EngineResult<()>;
+
+    // --- Always-on agent instances ---
+
+    /// The instance's record. Stores without instances (the open-source
+    /// runtime) refuse, so an instance can never be projected there by
+    /// accident.
+    async fn get_instance(
+        &self,
+        _key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// How many runs wait on one partition's instances.
+    async fn count_instance_waiting_runs(&self, _partition_id: u32) -> EngineResult<u64> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// Scan one partition's instance obligations in key order, after
+    /// `start_after`. Each entry is an instance whose leader must decide what
+    /// it does next, with the obligation's data.
+    async fn list_instance_obligations(
+        &self,
+        _partition_id: u32,
+        _limit: usize,
+        _start_after: Option<&crate::instance::InstanceKey>,
+    ) -> EngineResult<Vec<(crate::instance::InstanceKey, Vec<u8>)>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// The pending request to resume the instance's active run.
+    async fn get_instance_resume_request(
+        &self,
+        _key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// The instance's principals, kept beside its record: a
+    /// [`crate::instance::StoredPrincipals`].
+    async fn get_instance_principals(
+        &self,
+        _key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// The pending request to resume one of the instance's waiting runs.
+    async fn get_instance_waiting_resume_request(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _run_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A waiting item's content, kept beside its instance until a run takes it.
+    async fn get_inbox_item_content(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _item_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// Every key's entry in an instance's timer key index, in key order: what
+    /// the pending-timer limit counts.
+    async fn list_instance_timer_keys(
+        &self,
+        _key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Vec<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// The timer a key names within an instance.
+    async fn get_instance_timer_key(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _timer_key: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A message's entry in its instance's history, by its id.
+    async fn get_instance_message(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _message_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// An instance's messages, newest first, from just before `before_order`
+    /// (a journal position) when given: at most `limit` entries.
+    async fn scan_instance_messages(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _before_order: Option<u64>,
+        _limit: usize,
+    ) -> EngineResult<Vec<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A dead-lettered event's entry in its instance's queue, by its event id.
+    async fn get_instance_dead_letter(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _event_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// What the projection decided for a dead letter's retry or discard,
+    /// under the call's op id.
+    async fn get_instance_dead_letter_op(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _op_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// An instance's dead letters' entries, newest first, from just before
+    /// `before_order` (a place in the queue) when given: at most `limit`.
+    async fn scan_instance_dead_letters(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _before_order: Option<u64>,
+        _limit: usize,
+    ) -> EngineResult<Vec<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// The journal positions of an instance's newest messages, newest first.
+    async fn scan_instance_message_orders(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _limit: usize,
+    ) -> EngineResult<Vec<u64>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// An instance's messages that ended at or before `until_ms`, the
+    /// earliest ended first: (ended at, position, message id).
+    async fn scan_instance_messages_ended(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _until_ms: i64,
+        _limit: usize,
+    ) -> EngineResult<Vec<(i64, u64, String)>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// An instance's dropped messages whose ids still answer that they
+    /// expired, dropped at or before `until_ms`, the earliest dropped first:
+    /// (dropped at, position, message id).
+    async fn scan_instance_message_markers(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _until_ms: i64,
+        _limit: usize,
+    ) -> EngineResult<Vec<(i64, u64, String)>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// Whether a message was in the instance's history and, at `now_ms`,
+    /// still answers that it expired: for [`EXPIRED_ANSWERED_MS`] after it
+    /// was dropped.
+    ///
+    /// [`EXPIRED_ANSWERED_MS`]: crate::instance_messages::EXPIRED_ANSWERED_MS
+    async fn instance_message_expired(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _message_id: &str,
+        _now_ms: i64,
+    ) -> EngineResult<bool> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A cancel's recorded result, under its cancel id.
+    async fn get_instance_timer_cancel(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _cancel_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// One piece of an instance's state.
+    async fn get_instance_state(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _slot: &crate::instance_state::InstanceStateSlot,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A range of an instance's state, at most `limit` entries, in the order
+    /// the scan names.
+    async fn scan_instance_state(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _scan: &crate::instance_state::InstanceStateScan,
+        _limit: usize,
+    ) -> EngineResult<crate::instance_state::InstanceStateRows> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A cron of an instance, by its key.
+    async fn get_instance_cron(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _cron_key: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// Every cron of an instance, in key order, cancelled ones included.
+    async fn list_instance_crons(
+        &self,
+        _key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Vec<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A cron set's recorded result, under its set id.
+    async fn get_instance_cron_set(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _set_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A cron cancel's recorded result, under its cancel id.
+    async fn get_instance_cron_cancel(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _cancel_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
 
     // --- Sessions ---
 

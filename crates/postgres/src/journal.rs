@@ -465,7 +465,16 @@ impl PostgresJournal {
             },
             mode,
         )? {
-            AuthorityDecision::Activation { state, obligation } => {
+            AuthorityDecision::Activation {
+                state,
+                obligation,
+                lease,
+            } => {
+                if let Some(lease) = &lease {
+                    self.store_run_lease(transaction, partition, project_id, run_id, lease)
+                        .await?;
+                }
+
                 sqlx::query(
                     r#"
                     INSERT INTO agnt5_runtime.activation_authority_heads

@@ -49,6 +49,17 @@ pub const TERMINAL_OUTCOME_META: &str = "terminal_outcome";
 pub const TERMINALIZING_OWNER_META: &str = "terminalizing_owner";
 pub const TERMINALIZING_REASON_META: &str = "terminalizing_reason";
 pub const RUN_DEADLINE_MS_META: &str = "deadline_ms";
+/// The most running time (`Run.held_ms`) the run may use, in milliseconds.
+/// Pull dispatch stamps it on `run.assigned`; unlike `deadline_ms`, time the
+/// run spends waiting for a worker or a signal doesn't count against it.
+pub const RUN_TIME_LIMIT_MS_META: &str = "run_time_limit_ms";
+/// Why the runtime ended a run, beside its error code: `run_time_limit` for
+/// a run that used up its running time, `run_cost_cap` for one whose model
+/// calls booked its whole cost cap.
+pub const TERMINAL_REASON_META: &str = "terminal_reason";
+pub const TERMINAL_REASON_RUN_TIME_LIMIT: &str = "run_time_limit";
+pub const TERMINAL_REASON_RUN_COST_CAP: &str = "run_cost_cap";
+
 pub const CANCELLATION_REQUESTED_META: &str = "cancellation_requested";
 /// Run metadata holding the worker terminations that ended earlier attempts:
 /// a JSON array of `[attempt, reason]` pairs in attempt order, with 1-based
@@ -67,6 +78,20 @@ pub const WORKER_DISCONNECT_RECOVERY: &str = "worker_disconnect";
 pub const WORKER_TERMINATION_REASON_META: &str = "worker_termination_reason";
 /// Lease-loss record metadata naming why the runtime took the lease back.
 pub const LEASE_RECOVERY_REASON_META: &str = "lease_recovery_reason";
+/// Lease-loss record metadata asking the run projection to run the run's
+/// later attempts alone on a worker. All runs on a worker share one process,
+/// so when it runs out of memory nothing says which run used it; each run it
+/// held retries where it can't take the others down with it.
+pub const RUN_ALONE_META: &str = "run_alone";
+/// Run metadata, present once the run must run alone: when it last became
+/// dispatchable (Unix ms). Its wait for an idle worker is measured from here.
+pub const RUN_ALONE_QUEUED_AT_MS_META: &str = "run_alone_queued_at_ms";
+/// How long a run that must run alone waits for a worker holding no other
+/// run. After that it may share a busy worker, but never with another run
+/// that must run alone, so a deployment that is never idle can't hold it
+/// back for good, and the runs one out-of-memory kill took down never meet
+/// again.
+pub const RUN_ALONE_IDLE_WORKER_WAIT_MS: i64 = 60_000;
 /// Bounds the history; each reason is free text of up to 128 characters.
 const MAX_LEASE_WORKER_TERMINATIONS: usize = 16;
 const ATTEMPT_META: &str = "attempt";
@@ -331,9 +356,92 @@ pub fn strip_runtime_lease_loss_metadata(metadata: &mut std::collections::HashMa
         LEASE_WORKER_TERMINATIONS_META,
         WORKER_TERMINATION_REASON_META,
         LEASE_RECOVERY_REASON_META,
+        RUN_ALONE_META,
+        RUN_ALONE_QUEUED_AT_MS_META,
     ] {
         metadata.remove(key);
     }
+}
+
+/// Whether a worker termination that took back the leases of
+/// `runs_on_worker` runs makes each of them run alone from now on. Only an
+/// out-of-memory kill counts: one run's memory took the others down. A
+/// rollout or a crash says nothing about which run caused it.
+pub fn termination_isolates_runs(reason: &str, runs_on_worker: usize) -> bool {
+    runs_on_worker >= 2 && reason.eq_ignore_ascii_case("OOMKilled")
+}
+
+/// Which workers may take a run now, by what they already hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunAloneRule {
+    /// The run may share a worker with any run.
+    Any,
+    /// The run must run alone and is still waiting for a worker that holds
+    /// no other run.
+    IdleWorker,
+    /// The run must run alone but has waited out its idle-worker wait: any
+    /// worker that holds no other run that must run alone.
+    NoOtherAloneRun,
+}
+
+/// The workers a run may be leased to at `now_ms`.
+pub fn run_alone_rule(
+    metadata: &std::collections::HashMap<String, String>,
+    now_ms: i64,
+) -> RunAloneRule {
+    let Some(raw) = metadata.get(RUN_ALONE_QUEUED_AT_MS_META) else {
+        return RunAloneRule::Any;
+    };
+    // An unreadable wait start reads as a wait already over: the run still
+    // avoids other runs that must run alone, and can't be stranded.
+    let queued_at_ms = raw.parse::<i64>().unwrap_or(i64::MIN);
+    if now_ms.saturating_sub(queued_at_ms) < RUN_ALONE_IDLE_WORKER_WAIT_MS {
+        RunAloneRule::IdleWorker
+    } else {
+        RunAloneRule::NoOtherAloneRun
+    }
+}
+
+/// When a run that must run alone last started its wait for an idle worker,
+/// on any partition this process projects (Unix ms). It lets a run that may
+/// share any worker skip reading the worker's leases unless such a wait may
+/// still be open. The value is not persisted: for up to one wait after a
+/// restart, a run that may share any worker can join a worker a waiting run
+/// has just taken.
+static LAST_RUN_ALONE_QUEUED_AT_MS: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(i64::MIN);
+
+/// Record that a run that must run alone became dispatchable at
+/// `queued_at_ms`. The run projection calls this as it stamps the wait.
+pub fn note_run_alone_queued(queued_at_ms: i64) {
+    LAST_RUN_ALONE_QUEUED_AT_MS.fetch_max(queued_at_ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether any run this process has projected may still be inside its wait
+/// for an idle worker at `now_ms`.
+pub fn run_alone_wait_may_be_open(now_ms: i64) -> bool {
+    let last = LAST_RUN_ALONE_QUEUED_AT_MS.load(std::sync::atomic::Ordering::Relaxed);
+    now_ms.saturating_sub(last) < RUN_ALONE_IDLE_WORKER_WAIT_MS
+}
+
+/// Whether a run under `rule` can't share a worker with a run it holds,
+/// whose metadata is `held`. A run still waiting for an idle worker shares
+/// with nothing, in either direction: it joins no run, and no run joins it.
+pub fn cannot_share_worker(
+    rule: RunAloneRule,
+    held: &std::collections::HashMap<String, String>,
+    now_ms: i64,
+) -> bool {
+    match rule {
+        RunAloneRule::IdleWorker => true,
+        RunAloneRule::NoOtherAloneRun => must_run_alone(held),
+        RunAloneRule::Any => run_alone_rule(held, now_ms) == RunAloneRule::IdleWorker,
+    }
+}
+
+/// Whether a run must run alone.
+pub fn must_run_alone(metadata: &std::collections::HashMap<String, String>) -> bool {
+    metadata.contains_key(RUN_ALONE_QUEUED_AT_MS_META)
 }
 
 /// The worker terminations recorded for earlier attempts, in attempt order.
@@ -754,5 +862,101 @@ mod tests {
             lease_worker_terminations(&bounded).len(),
             MAX_LEASE_WORKER_TERMINATIONS
         );
+    }
+
+    #[test]
+    fn only_an_out_of_memory_kill_of_a_shared_worker_isolates_its_runs() {
+        assert!(termination_isolates_runs("OOMKilled", 2));
+        assert!(termination_isolates_runs("oomkilled", 16));
+        // The run alone on the worker is the one that used the memory.
+        assert!(!termination_isolates_runs("OOMKilled", 1));
+        assert!(!termination_isolates_runs("Error", 2));
+        assert!(!termination_isolates_runs("process exited with code 1", 2));
+    }
+
+    #[test]
+    fn a_run_alone_waits_for_an_idle_worker_then_only_avoids_other_runs_alone() {
+        let mut metadata = std::collections::HashMap::new();
+        assert_eq!(run_alone_rule(&metadata, 10_000), RunAloneRule::Any);
+        assert!(!must_run_alone(&metadata));
+
+        metadata.insert(RUN_ALONE_QUEUED_AT_MS_META.to_string(), "10000".to_string());
+        assert!(must_run_alone(&metadata));
+        assert_eq!(run_alone_rule(&metadata, 10_000), RunAloneRule::IdleWorker);
+        assert_eq!(run_alone_rule(&metadata, 69_999), RunAloneRule::IdleWorker);
+        assert_eq!(
+            run_alone_rule(&metadata, 70_000),
+            RunAloneRule::NoOtherAloneRun
+        );
+
+        metadata.insert(
+            RUN_ALONE_QUEUED_AT_MS_META.to_string(),
+            "not a time".to_string(),
+        );
+        assert_eq!(
+            run_alone_rule(&metadata, 10_000),
+            RunAloneRule::NoOtherAloneRun
+        );
+    }
+
+    #[test]
+    fn a_run_waiting_for_an_idle_worker_shares_with_nothing_in_either_direction() {
+        let ordinary = std::collections::HashMap::new();
+        let waiting = std::collections::HashMap::from([(
+            RUN_ALONE_QUEUED_AT_MS_META.to_string(),
+            "10000".to_string(),
+        )]);
+        // Inside the wait (10 000 to 70 000): it joins no run, and an
+        // ordinary run can't join it.
+        assert!(cannot_share_worker(
+            RunAloneRule::IdleWorker,
+            &ordinary,
+            20_000
+        ));
+        assert!(cannot_share_worker(RunAloneRule::Any, &waiting, 20_000));
+        // Once the wait is over, ordinary runs share with it again, and it
+        // only avoids other runs that must run alone.
+        assert!(!cannot_share_worker(RunAloneRule::Any, &waiting, 70_000));
+        assert!(!cannot_share_worker(
+            RunAloneRule::NoOtherAloneRun,
+            &ordinary,
+            70_000
+        ));
+        assert!(cannot_share_worker(
+            RunAloneRule::NoOtherAloneRun,
+            &waiting,
+            70_000
+        ));
+        // Two ordinary runs always share.
+        assert!(!cannot_share_worker(RunAloneRule::Any, &ordinary, 20_000));
+    }
+
+    #[test]
+    fn the_wait_hint_is_open_for_one_wait_after_the_latest_run_alone_was_queued() {
+        // Far beyond any timestamp another test notes, so tests running
+        // beside this one can't move the hint past it.
+        let queued_at_ms = i64::MAX / 2;
+        note_run_alone_queued(queued_at_ms);
+        note_run_alone_queued(queued_at_ms - 1_000_000);
+        assert!(run_alone_wait_may_be_open(queued_at_ms));
+        assert!(run_alone_wait_may_be_open(
+            queued_at_ms + RUN_ALONE_IDLE_WORKER_WAIT_MS - 1
+        ));
+        assert!(!run_alone_wait_may_be_open(
+            queued_at_ms + RUN_ALONE_IDLE_WORKER_WAIT_MS
+        ));
+    }
+
+    #[test]
+    fn callers_and_workers_cannot_set_run_alone() {
+        let mut metadata = std::collections::HashMap::from([
+            (RUN_ALONE_META.to_string(), "true".to_string()),
+            (RUN_ALONE_QUEUED_AT_MS_META.to_string(), "1".to_string()),
+            ("component_name".to_string(), "load".to_string()),
+        ]);
+        strip_runtime_lease_loss_metadata(&mut metadata);
+        assert!(!metadata.contains_key(RUN_ALONE_META));
+        assert!(!must_run_alone(&metadata));
+        assert!(metadata.contains_key("component_name"));
     }
 }
