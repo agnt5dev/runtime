@@ -265,7 +265,16 @@ impl MemorySegment {
                     },
                     mode,
                 )? {
-                    AuthorityDecision::Activation { state, obligation } => {
+                    AuthorityDecision::Activation {
+                        state,
+                        obligation,
+                        lease,
+                    } => {
+                        if let Some(lease) = &lease {
+                            pending_run_leases
+                                .insert(lease_key.clone(), encode_run_lease_entry(lease));
+                        }
+
                         pending_activation_heads.insert(
                             activation_head_key(
                                 &state.identity.project_id,

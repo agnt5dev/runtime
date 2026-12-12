@@ -44,6 +44,8 @@ pub struct EngineMetrics {
     pub stale_worker_mutations: Counter<u64>,
     pub checkpoint_phase_duration: Histogram<f64>,
     pub activation_phase_duration: Histogram<f64>,
+    /// Model calls a run's cost cap kept from starting, by `reason`.
+    pub activation_spend_refusals: Counter<u64>,
 
     // --- Cache ---
     pub cache_lookups: Counter<u64>,
@@ -188,6 +190,12 @@ impl EngineMetrics {
                 )
                 .with_unit("ms")
                 .with_boundaries(engine_proto::buckets::fast_latency_ms())
+                .build(),
+            activation_spend_refusals: meter
+                .u64_counter("agnt5.runtime.activation.spend_refusals")
+                .with_description(
+                    "Model calls refused on a run with a cost cap, labeled by reason: run_cost_cap, unpriced_model or bounds_missing",
+                )
                 .build(),
             renew_job_lease_count: meter
                 .u64_counter("agnt5.runtime.engine.renew_job_lease.count")

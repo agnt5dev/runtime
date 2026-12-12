@@ -34,6 +34,12 @@ pub struct TryGrantLease {
     pub worker_id: String,
     pub worker_session_id: String,
     pub lease_timeout_ms: i64,
+    /// Other runs the coordinator is granting to the same worker in this
+    /// round. Advisory, so it stays out of the request fingerprint.
+    pub sibling_run_ids: Vec<String>,
+    /// Runs the coordinator granted to the same worker moments ago, whose
+    /// leases this node may not have projected yet. Advisory too.
+    pub recent_run_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -54,8 +60,15 @@ pub enum GrantOutcome {
     AlreadyLeased,
     RunSettled,
     Incompatible,
-    NotLeader { owner: Option<String> },
-    ResourceExhausted { retry_after_ms: u64 },
+    NotLeader {
+        owner: Option<String>,
+    },
+    ResourceExhausted {
+        retry_after_ms: u64,
+    },
+    /// The run must run alone and the worker holds a run it can't share
+    /// with. Another worker, or this one once it is free, can take it.
+    WorkerBusy,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -142,6 +155,29 @@ impl<'a, S: Segment> RunLeaseAuthority<'a, S> {
                 .is_none()
         {
             return Ok(GrantOutcome::Incompatible);
+        }
+        match self
+            .service
+            .worker_busy_for_run_alone(
+                &run,
+                &request.worker_id,
+                &request.sibling_run_ids,
+                &request.recent_run_ids,
+                now_ms(),
+            )
+            .await
+        {
+            Ok(false) => {}
+            Ok(true) => return Ok(GrantOutcome::WorkerBusy),
+            // Running alone protects other runs from this one; a lease index
+            // that can't be read must not keep the run from running at all.
+            Err(error) => tracing::warn!(
+                project_id = %request.project_id,
+                run_id = %request.run_id,
+                worker_id = %request.worker_id,
+                error = %error,
+                "could not check the worker for a run that must run alone; granting"
+            ),
         }
 
         let lease_id = uuid::Uuid::now_v7().to_string();

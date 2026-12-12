@@ -18,7 +18,7 @@
 //! signal: per-partition lag behind the segment tail, sampled on a
 //! timer (see `processor_lag`).
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Wall-clock timestamp (ms since epoch) of the most recent record
@@ -27,11 +27,68 @@ use std::sync::Arc;
 /// rather than `now_ms` (which would alarm) until the first record
 /// lands.
 #[derive(Clone, Default, Debug)]
-pub struct LagClock(Arc<AtomicI64>);
+pub struct LagClock(Arc<AtomicI64>, AppliedOffsets);
+
+/// The newest offset each local partition has committed to the store, for
+/// reads that must see a write: a read waits until its partition is applied
+/// through the offset the write returned.
+#[derive(Clone, Default, Debug)]
+struct AppliedOffsets(Arc<std::sync::RwLock<std::collections::HashMap<u32, Arc<AtomicU64>>>>);
 
 impl LagClock {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Record that `partition_id` has committed the record at `offset` (the
+    /// journal's encoded offset). Called after the projection commit, so a
+    /// reader that sees the offset sees the record's writes.
+    pub fn record_applied_offset(&self, partition_id: u32, offset: u64) {
+        let (_, local) =
+            engine_core::partition_offset::decode_offset(engine_core::types::Offset(offset));
+        let slot = self
+            .1
+             .0
+            .read()
+            .ok()
+            .and_then(|slots| slots.get(&partition_id).cloned());
+        let slot = match slot {
+            Some(slot) => slot,
+            None => match self.1 .0.write() {
+                Ok(mut slots) => slots.entry(partition_id).or_default().clone(),
+                Err(_) => return,
+            },
+        };
+        slot.fetch_max(local + 1, Ordering::Release);
+    }
+
+    /// Start `partition_id` at the local offset its processor resumes from:
+    /// everything below it was committed before this process started. The
+    /// offsets live only in memory, so without this an idle partition
+    /// would look unapplied after a restart until its next record.
+    pub fn seed_applied_through(&self, partition_id: u32, local_exclusive: u64) {
+        if let Ok(mut slots) = self.1 .0.write() {
+            slots
+                .entry(partition_id)
+                .or_default()
+                .fetch_max(local_exclusive, Ordering::Release);
+        }
+    }
+
+    /// How far `partition_id` is committed, as the exclusive local offset:
+    /// every record below it is visible in the store. Zero before its first
+    /// record.
+    pub fn applied_through(&self, partition_id: u32) -> u64 {
+        self.1
+             .0
+            .read()
+            .ok()
+            .and_then(|slots| {
+                slots
+                    .get(&partition_id)
+                    .map(|slot| slot.load(Ordering::Acquire))
+            })
+            .unwrap_or(0)
     }
 
     /// Update the last-applied timestamp. Called by the partition
@@ -70,6 +127,38 @@ impl LagClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restarted_partition_starts_where_it_resumes() {
+        let clock = LagClock::default();
+        clock.seed_applied_through(2, 41);
+        assert_eq!(clock.applied_through(2), 41);
+        assert_eq!(clock.applied_through(1), 0);
+        // A record below the seed doesn't move it back.
+        clock.record_applied_offset(
+            2,
+            engine_core::partition_offset::encode_offset(2, 7)
+                .unwrap()
+                .0,
+        );
+        assert_eq!(clock.applied_through(2), 41);
+    }
+
+    #[test]
+    fn applied_offsets_are_per_partition_and_only_move_forward() {
+        let clock = LagClock::new();
+        let at = |partition, local| {
+            engine_core::partition_offset::encode_offset(partition, local)
+                .unwrap()
+                .0
+        };
+        assert_eq!(clock.applied_through(3), 0);
+        clock.record_applied_offset(3, at(3, 10));
+        clock.clone().record_applied_offset(3, at(3, 7));
+        clock.record_applied_offset(4, at(4, 0));
+        assert_eq!(clock.applied_through(3), 11);
+        assert_eq!(clock.applied_through(4), 1);
+    }
 
     #[test]
     fn unset_lag_is_zero() {

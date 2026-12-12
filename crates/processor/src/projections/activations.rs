@@ -164,6 +164,7 @@ mod tests {
     fn accepted_completion_projects_result_state_and_outbox_together() {
         let begin = BeginActivationCommand {
             request: BeginActivationRequest {
+                model_bounds: None,
                 project_id: "project-1".to_string(),
                 run_id: "run-1".to_string(),
                 parent_activation_id: String::new(),
@@ -180,8 +181,10 @@ mod tests {
                 display_name: String::new(),
                 input_data: Vec::new(),
                 display_parent_correlation_id: String::new(),
+                requires_confirmation: false,
             },
             issued_fence_token: b"fence-1".to_vec(),
+            verdict: Default::default(),
         };
         let started = decide_begin(None, &begin).unwrap();
         let mut started_record = to_engine_record(&started.records[0], 1).unwrap();
@@ -274,6 +277,7 @@ mod tests {
     fn replay_before_materialized_activation_offset_is_a_noop() {
         let begin = BeginActivationCommand {
             request: BeginActivationRequest {
+                model_bounds: None,
                 project_id: "project-1".to_string(),
                 run_id: "run-1".to_string(),
                 parent_activation_id: String::new(),
@@ -290,8 +294,10 @@ mod tests {
                 display_name: String::new(),
                 input_data: Vec::new(),
                 display_parent_correlation_id: String::new(),
+                requires_confirmation: false,
             },
             issued_fence_token: b"fence-1".to_vec(),
+            verdict: Default::default(),
         };
         let started = decide_begin(None, &begin).unwrap();
         let mut started_record = to_engine_record(&started.records[0], 1).unwrap();
@@ -355,6 +361,7 @@ mod tests {
         };
         let begin = BeginActivationCommand {
             request: BeginActivationRequest {
+                model_bounds: None,
                 project_id: "project-1".to_string(),
                 run_id: "run-1".to_string(),
                 parent_activation_id: "actv1_parent".to_string(),
@@ -371,8 +378,10 @@ mod tests {
                 display_name: String::new(),
                 input_data: Vec::new(),
                 display_parent_correlation_id: String::new(),
+                requires_confirmation: false,
             },
             issued_fence_token: b"fence-1".to_vec(),
+            verdict: Default::default(),
         };
         let started = decide_begin(None, &begin).unwrap();
         let mut started_record = to_engine_record(&started.records[0], 1).unwrap();

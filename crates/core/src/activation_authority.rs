@@ -80,6 +80,17 @@ pub struct RunLeaseEntry {
     /// Replicas must fence the entire lease fold against their committed prefix.
     #[prost(uint64, optional, tag = "13")]
     pub updated_offset: Option<u64>,
+    /// The run's cost cap in micro-dollars, from its latest assignment. The
+    /// next three fields are the run's spend ledger (`crate::run_spend`): it
+    /// belongs to the run, so every lease transition carries it over. A
+    /// change to the ledger leaves `updated_offset` alone, since that marks
+    /// the lease's own transitions.
+    #[prost(int64, optional, tag = "14")]
+    pub spend_cap_micros: Option<i64>,
+    #[prost(int64, tag = "15")]
+    pub spend_booked_micros: i64,
+    #[prost(message, repeated, tag = "16")]
+    pub spend_open: Vec<crate::run_spend::SpendReservation>,
 }
 
 impl RunLeaseEntry {
@@ -124,6 +135,9 @@ pub struct ActivationProbe {
     pub requires_parent_active: bool,
     pub requires_children_settled: bool,
     pub lease_guard: Option<ActivationLeaseGuard>,
+    /// The record's effect on its run's spend ledger: a model call's
+    /// reservation, or the end of a model call.
+    pub spend: Option<crate::run_spend::SpendEffect>,
 }
 
 /// The run lease a worker-driven activation write was validated against. The
@@ -187,6 +201,8 @@ pub struct RunAssignmentProbe {
     pub project_id: String,
     pub run_id: String,
     pub lease: RunLeaseEntry,
+    /// The run cost cap the assignment was stamped with.
+    pub spend_cap_micros: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,7 +245,7 @@ impl AuthorityProbe {
 
     pub fn reads_lease(&self) -> bool {
         match self {
-            Self::Activation(probe) => probe.lease_guard.is_some(),
+            Self::Activation(probe) => probe.lease_guard.is_some() || probe.spend.is_some(),
             _ => true,
         }
     }
@@ -267,6 +283,8 @@ pub enum AuthorityDecision {
     Activation {
         state: ActivationState,
         obligation: ObligationMutation,
+        /// The run's lease entry, when the record changed its spend ledger.
+        lease: Option<RunLeaseEntry>,
     },
     RunAssignment {
         project_id: String,
@@ -310,6 +328,7 @@ pub fn authority_probe(record: &Record) -> EngineResult<Option<AuthorityProbe>> 
                 project_id: record.project_id.clone(),
                 run_id: record.run_id.clone(),
                 lease,
+                spend_cap_micros: crate::run_spend::assignment_cap(record),
             }))),
             None if strict => Err(EngineError::InvalidArgument(
                 "lease-backed run.assigned requires non-empty metadata[lease_id]".to_string(),
@@ -411,6 +430,10 @@ fn assignment_lease(record: &Record) -> EngineResult<Option<RunLeaseEntry>> {
             .unwrap_or_default(),
         grant_request_fingerprint: field(crate::lease_fence::RUN_META_GRANT_REQUEST_FINGERPRINT)
             .unwrap_or_default(),
+        // Spend is carried over from the previous entry by the fold.
+        spend_cap_micros: None,
+        spend_booked_micros: 0,
+        spend_open: Vec::new(),
     }))
 }
 
@@ -519,6 +542,7 @@ fn activation_probe(record: &Record) -> EngineResult<AuthorityProbe> {
         }
     };
     let requires_children_settled = matches!(event, Event::Completed(_));
+    let spend = spend_effect(record, event, &activation_id);
     Ok(AuthorityProbe::Activation(ActivationProbe {
         canonical,
         project_id,
@@ -533,7 +557,65 @@ fn activation_probe(record: &Record) -> EngineResult<AuthorityProbe> {
         is_snapshot,
         requires_children_settled,
         lease_guard: ActivationLeaseGuard::from_record(record),
+        spend,
     }))
+}
+
+/// A model call's effect on its run's spend ledger. Only `MODEL` activations
+/// are priced; a `started` record without a reservation is a call on a run
+/// with no cap, or a refused call's record, and changes nothing.
+fn spend_effect(
+    record: &Record,
+    event: &Event,
+    activation_id: &str,
+) -> Option<crate::run_spend::SpendEffect> {
+    use crate::run_spend::{decode_reservation, Settlement, SpendEffect};
+    let model = ActivationKind::Model as i32;
+    let settle = |settlement, usage: Option<&engine_proto::ActivationUsage>| SpendEffect::Settle {
+        activation_id: activation_id.to_string(),
+        settlement,
+        usage: usage.map(crate::run_spend::TokenUsage::from_activation),
+    };
+    match event {
+        Event::Started(value) if value.kind == model => record
+            .metadata
+            .get(crate::run_spend::META_SPEND_RESERVATION)
+            .and_then(|value| decode_reservation(value))
+            .map(|stamp| SpendEffect::Reserve {
+                activation_id: activation_id.to_string(),
+                stamp,
+            }),
+        Event::Completed(value) if value.header.kind == model => {
+            Some(settle(Settlement::Completed, value.usage.as_ref()))
+        }
+        Event::Failed(value) if value.header.kind == model => {
+            let unknown = value.external_outcome_certainty
+                == engine_proto::ActivationExternalOutcomeCertainty::Unknown as i32;
+            let settlement = if unknown {
+                Settlement::UnknownOutcome
+            } else {
+                Settlement::KnownFailure
+            };
+            Some(settle(settlement, value.usage.as_ref()))
+        }
+        Event::UnknownOutcome(value)
+            if value
+                .failure
+                .as_ref()
+                .is_some_and(|failure| failure.header.kind == model) =>
+        {
+            let usage = value
+                .failure
+                .as_ref()
+                .and_then(|failure| failure.usage.as_ref());
+            Some(settle(Settlement::UnknownOutcome, usage))
+        }
+        // A cancelled call may have reached the provider.
+        Event::Cancelled(value) if value.header.kind == model => {
+            Some(settle(Settlement::UnknownOutcome, None))
+        }
+        _ => None,
+    }
 }
 
 pub fn decide_authority(
@@ -576,6 +658,11 @@ pub fn decide_authority(
             let mut lease = probe.lease.clone();
             lease.accepted_offset = Some(accepted_offset.0);
             lease.updated_offset = Some(accepted_offset.0);
+            crate::run_spend::carry_into_assignment(
+                context.lease.as_ref(),
+                &mut lease,
+                probe.spend_cap_micros,
+            );
             Ok(AuthorityDecision::RunAssignment {
                 project_id: probe.project_id.clone(),
                 run_id: probe.run_id.clone(),
@@ -589,7 +676,12 @@ pub fn decide_authority(
                     reason: "run is already terminal".to_string(),
                 });
             }
+            let previous = context.lease.clone();
             let mut lease = decide_lease_transition(probe, context.lease, mode)?;
+            crate::run_spend::carry(previous.as_ref(), &mut lease);
+            if !matches!(probe.transition, LeaseTransition::Renewal { .. }) {
+                crate::run_spend::book_open(&mut lease);
+            }
             lease.updated_offset = Some(accepted_offset.0);
             Ok(AuthorityDecision::RunLease {
                 project_id: probe.project_id.clone(),
@@ -605,6 +697,7 @@ pub fn decide_authority(
                 )?;
             }
             let already_terminal = context.run_terminal_offset.is_some();
+            let previous = context.lease.clone();
             let lease = match &probe.fence {
                 Some(fence) => {
                     if already_terminal && mode == AuthorityMode::Live {
@@ -634,6 +727,8 @@ pub fn decide_authority(
                     .map(|entry| entry.released("terminal")),
             };
             let lease = lease.map(|mut lease| {
+                crate::run_spend::carry(previous.as_ref(), &mut lease);
+                crate::run_spend::book_open(&mut lease);
                 lease.updated_offset = Some(accepted_offset.0);
                 lease
             });
@@ -703,6 +798,7 @@ fn decide_activation(
         )?;
     }
 
+    let lease = decide_spend(probe, context.lease, mode)?;
     let prior = context.current;
     let was_obligation = prior
         .as_ref()
@@ -728,7 +824,34 @@ fn decide_activation(
     } else {
         ObligationMutation::None
     };
-    Ok(AuthorityDecision::Activation { state, obligation })
+    Ok(AuthorityDecision::Activation {
+        state,
+        obligation,
+        lease,
+    })
+}
+
+/// Fold a model call's reservation or settlement into the run's ledger.
+/// A run without a lease entry has no ledger to fold into: its assignment
+/// predates the index, and so predates any cap.
+fn decide_spend(
+    probe: &ActivationProbe,
+    lease: Option<RunLeaseEntry>,
+    mode: AuthorityMode,
+) -> EngineResult<Option<RunLeaseEntry>> {
+    let (Some(effect), Some(mut entry)) = (probe.spend.as_ref(), lease) else {
+        return Ok(None);
+    };
+    match crate::run_spend::apply(&mut entry, effect, mode) {
+        Ok(true) => Ok(Some(entry)),
+        Ok(false) => Ok(None),
+        Err(refusal) => Err(EngineError::RunCostCap {
+            run_id: probe.run_id.clone(),
+            cap_micros: refusal.cap_micros,
+            spent_micros: refusal.spent_micros,
+            reservation_micros: refusal.reservation_micros,
+        }),
+    }
 }
 
 fn decide_lease_transition(

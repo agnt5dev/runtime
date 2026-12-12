@@ -307,6 +307,7 @@ mod tests {
             None,
             &BeginActivationCommand {
                 request: BeginActivationRequest {
+                    model_bounds: None,
                     project_id: PROJECT.to_string(),
                     run_id: "run-1".to_string(),
                     parent_activation_id: "parent-1".to_string(),
@@ -322,8 +323,10 @@ mod tests {
                     display_name: "load".to_string(),
                     input_data: Vec::new(),
                     display_parent_correlation_id: String::new(),
+                    requires_confirmation: false,
                 },
                 issued_fence_token: b"fence-a".to_vec(),
+                verdict: Default::default(),
             },
         )
         .unwrap();
