@@ -33,6 +33,12 @@ pub const META_FENCE_REASON: &str = "agnt5_fence_reason";
 pub const META_RESUME_SOURCE_ID: &str = "agnt5_resume_source_id";
 
 pub const RUN_META_LEASE_SESSION_HASH: &str = "lease_session_hash";
+/// Where the worker session a pull lease was granted to sits in its worker's
+/// session order, as a [`LeaseSessionOrder`]. A worker whose session token
+/// expires registers a newer one while its jobs still run; the runtime orders
+/// a worker's sessions by issuance, so this lets it tell the worker's newer
+/// session (which inherits the lease) from an older one (which must not).
+pub const RUN_META_LEASE_SESSION_ORDER: &str = "lease_session_order";
 pub const RUN_META_LEASE_ATTEMPT: &str = "lease_attempt";
 pub const RUN_META_DISPATCH_GENERATION: &str = "lease_dispatch_generation";
 pub const RUN_META_GRANT_ID: &str = "grant_id";
@@ -84,6 +90,8 @@ pub const RESERVED_FENCE_METADATA_KEYS: &[&str] = &[
     META_FENCE_ATTEMPT,
     META_FENCE_RECEIVED_AT_MS,
     META_FENCE_REASON,
+    // Marks a recovery fence revocation, which does not consume an attempt.
+    crate::recovery_fence::RECOVERY_FENCE_META,
 ];
 
 /// Return the shared signing key used by worker-session tokens. Production
@@ -98,6 +106,64 @@ pub fn worker_session_signing_key() -> String {
 
 pub fn worker_session_hash(session_id: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(session_id.as_bytes()))
+}
+
+/// The issuance order of the session a pull lease was granted to: the same
+/// `(issued_at_ms, routing_id)` pair the worker session registry orders a
+/// worker's sessions by, bound to the session hash the lease names.
+///
+/// The binding matters because lease metadata is copied and merged: a run
+/// projection keeps a previous lease's keys until something overwrites them,
+/// and a node that predates this key grants leases without it. An order read
+/// next to a different session hash describes some other grant, so
+/// [`Self::from_lease_metadata`] ignores it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseSessionOrder {
+    pub issued_at_ms: i64,
+    pub routing_id: String,
+    pub session_hash: String,
+}
+
+impl LeaseSessionOrder {
+    pub fn encode(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.issued_at_ms, self.routing_id, self.session_hash
+        )
+    }
+
+    pub fn decode(value: &str) -> Option<Self> {
+        let mut parts = value.splitn(3, ':');
+        let issued_at_ms = parts.next()?.parse::<i64>().ok()?;
+        let routing_id = parts.next()?.to_string();
+        let session_hash = parts.next()?.to_string();
+        if session_hash.is_empty() {
+            return None;
+        }
+        Some(Self {
+            issued_at_ms,
+            routing_id,
+            session_hash,
+        })
+    }
+
+    /// The order recorded with a lease, only when it describes the session
+    /// hash the same metadata grants the lease to.
+    pub fn from_lease_metadata(metadata: &HashMap<String, String>) -> Option<Self> {
+        let granted_hash = metadata
+            .get(RUN_META_LEASE_SESSION_HASH)
+            .filter(|hash| !hash.is_empty())?;
+        let order = metadata
+            .get(RUN_META_LEASE_SESSION_ORDER)
+            .and_then(|value| Self::decode(value))?;
+        (&order.session_hash == granted_hash).then_some(order)
+    }
+
+    /// Whether a session issued at `issued_at_ms` with `routing_id` comes
+    /// strictly after this one in its worker's session order.
+    pub fn is_older_than(&self, issued_at_ms: i64, routing_id: &str) -> bool {
+        (self.issued_at_ms, self.routing_id.as_str()) < (issued_at_ms, routing_id)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +202,10 @@ pub enum LeaseExpiryReason {
     Timeout,
     /// The owning worker session disconnected. No clock comparison.
     WorkerDisconnect,
+    /// An operator stopped the agent instance that owns the run. Its leader
+    /// holds the run with a `run.paused` that ends the attempt's lease. No
+    /// clock comparison.
+    OperatorStop,
 }
 
 impl LeaseExpiryReason {
@@ -143,6 +213,7 @@ impl LeaseExpiryReason {
         match self {
             Self::Timeout => "timeout",
             Self::WorkerDisconnect => "worker_disconnect",
+            Self::OperatorStop => "operator_stop",
         }
     }
 
@@ -150,6 +221,7 @@ impl LeaseExpiryReason {
         match value {
             "timeout" => Some(Self::Timeout),
             "worker_disconnect" => Some(Self::WorkerDisconnect),
+            "operator_stop" => Some(Self::OperatorStop),
             _ => None,
         }
     }
@@ -268,6 +340,11 @@ pub fn lease_fence(record: &Record) -> EngineResult<Option<LeaseFence>> {
             record.event_type.as_str(),
             "run.completed" | "run.failed" | "run.paused" | "workflow.paused"
         ),
+        // An operator stop holds the run rather than retrying or failing it,
+        // so it fences a pause, and only a pause.
+        LeaseFenceKind::LeaseExpiry if expiry_reason == Some(LeaseExpiryReason::OperatorStop) => {
+            record.event_type == "run.paused"
+        }
         LeaseFenceKind::LeaseExpiry => {
             matches!(
                 record.event_type.as_str(),
@@ -339,6 +416,7 @@ pub fn strip_stale_resume_metadata(metadata: &mut HashMap<String, String>) {
         RUN_META_LEASE_ATTEMPT,
         "lease_expires_at_ms",
         RUN_META_LEASE_SESSION_HASH,
+        RUN_META_LEASE_SESSION_ORDER,
         "lease_worker_id",
         "lease_timeout_ms",
         RUN_META_GRANT_ID,
@@ -453,6 +531,23 @@ mod tests {
             .insert("lease_expires_at_ms".to_string(), "5000".to_string());
         assert_eq!(renewed_lease_expiry(&renewed), Some(5000));
         assert!(lease_fence(&renewed).unwrap().is_some());
+
+        // An operator stop fences a pause, and nothing else; no other expiry
+        // fences a pause.
+        let mut stop = fence(LeaseFenceKind::LeaseExpiry);
+        stop.expiry_reason = Some(LeaseExpiryReason::OperatorStop);
+        let mut hold = record("run.paused");
+        stop.stamp(&mut hold);
+        assert_eq!(
+            lease_fence(&hold).unwrap().unwrap().expiry_reason,
+            Some(LeaseExpiryReason::OperatorStop)
+        );
+        let mut stopped_expiry = record(RUN_LEASE_EXPIRED_EVENT);
+        stop.stamp(&mut stopped_expiry);
+        assert!(lease_fence(&stopped_expiry).is_err());
+        let mut timed_out_pause = record("run.paused");
+        fence(LeaseFenceKind::LeaseExpiry).stamp(&mut timed_out_pause);
+        assert!(lease_fence(&timed_out_pause).is_err());
     }
 
     #[test]
@@ -524,5 +619,75 @@ mod answer_metadata_tests {
             metadata,
             HashMap::from([("component_name".into(), "agent".into())])
         );
+    }
+}
+
+#[cfg(test)]
+mod lease_session_order_tests {
+    use super::*;
+
+    fn order(issued_at_ms: i64, routing_id: &str, session: &str) -> LeaseSessionOrder {
+        LeaseSessionOrder {
+            issued_at_ms,
+            routing_id: routing_id.into(),
+            session_hash: worker_session_hash(session),
+        }
+    }
+
+    #[test]
+    fn order_round_trips_and_is_read_only_beside_its_own_session_hash() {
+        let granted = order(1_000, "0190-a", "session-1");
+        assert_eq!(
+            LeaseSessionOrder::decode(&granted.encode()),
+            Some(granted.clone())
+        );
+
+        let mut metadata = HashMap::from([
+            (
+                RUN_META_LEASE_SESSION_HASH.to_string(),
+                worker_session_hash("session-1"),
+            ),
+            (RUN_META_LEASE_SESSION_ORDER.to_string(), granted.encode()),
+        ]);
+        assert_eq!(
+            LeaseSessionOrder::from_lease_metadata(&metadata),
+            Some(granted)
+        );
+
+        // A later grant overwrote the hash but not the order.
+        metadata.insert(
+            RUN_META_LEASE_SESSION_HASH.to_string(),
+            worker_session_hash("session-2"),
+        );
+        assert_eq!(LeaseSessionOrder::from_lease_metadata(&metadata), None);
+
+        metadata.remove(RUN_META_LEASE_SESSION_HASH);
+        assert_eq!(LeaseSessionOrder::from_lease_metadata(&metadata), None);
+        assert_eq!(LeaseSessionOrder::decode("1000"), None);
+        assert_eq!(LeaseSessionOrder::decode("x:r:h"), None);
+        assert_eq!(LeaseSessionOrder::decode("1000:r:"), None);
+    }
+
+    #[test]
+    fn order_compares_issuance_then_routing_id() {
+        let granted = order(1_000, "0190-b", "session-1");
+        assert!(granted.is_older_than(1_001, "0190-a"));
+        assert!(granted.is_older_than(1_000, "0190-c"));
+        assert!(
+            !granted.is_older_than(1_000, "0190-b"),
+            "the same session is not newer"
+        );
+        assert!(!granted.is_older_than(1_000, "0190-a"));
+        assert!(!granted.is_older_than(999, "0190-z"));
+    }
+
+    #[test]
+    fn order_does_not_cross_a_resume() {
+        let mut metadata = HashMap::from([(
+            RUN_META_LEASE_SESSION_ORDER.to_string(),
+            order(1, "r", "s").encode(),
+        )]);
+        strip_stale_resume_metadata(&mut metadata);
+        assert!(metadata.is_empty());
     }
 }

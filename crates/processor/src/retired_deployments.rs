@@ -245,6 +245,57 @@ pub fn cancellation_record(
     }
 }
 
+/// First wait before the drainer retries a cancel that failed.
+const CANCEL_RETRY_BACKOFF_MIN: Duration = Duration::from_secs(1);
+/// Longest wait between cancel retries: the reconciler's pass interval, so a
+/// row that keeps failing is tried about as often as a pull run is.
+const CANCEL_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(300);
+
+/// `(project_id, run_id)` to failed cancels in a row and when the last failed.
+type CancelFailures = std::sync::Mutex<HashMap<(String, String), (u32, Instant)>>;
+
+static CANCEL_FAILURES: OnceLock<CancelFailures> = OnceLock::new();
+
+fn cancel_failures() -> &'static CancelFailures {
+    CANCEL_FAILURES.get_or_init(Default::default)
+}
+
+/// Record a failed cancel of this run and return how long the drainer should
+/// wait before trying it again. The wait doubles with each failure in a row,
+/// so a cancel that fails the same way every time is retried a few times and
+/// then once per reconciler pass, instead of on the drainer's short retry
+/// timer. Returns the failure count too, for the log line.
+pub(crate) fn cancel_failed(project_id: &str, run_id: &str) -> (u32, Duration) {
+    let now = Instant::now();
+    let Ok(mut failures) = cancel_failures().lock() else {
+        return (1, CANCEL_RETRY_BACKOFF_MIN);
+    };
+    // A run whose row went away without a successful cancel here, cancelled
+    // by a user or on another replica, leaves its count behind; drop counts
+    // that no retry has touched for well past the longest wait.
+    failures.retain(|_, (_, last)| now.duration_since(*last) < CANCEL_RETRY_BACKOFF_MAX * 2);
+    let entry = failures
+        .entry((project_id.to_string(), run_id.to_string()))
+        .or_insert((0, now));
+    entry.0 = entry.0.saturating_add(1);
+    entry.1 = now;
+    (entry.0, cancel_retry_backoff(entry.0))
+}
+
+/// Forget a run's failed cancels once one succeeds.
+pub(crate) fn cancel_succeeded(project_id: &str, run_id: &str) {
+    if let Ok(mut failures) = cancel_failures().lock() {
+        failures.remove(&(project_id.to_string(), run_id.to_string()));
+    }
+}
+
+fn cancel_retry_backoff(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    CANCEL_RETRY_BACKOFF_MIN
+        .saturating_mul(1 << doublings)
+        .min(CANCEL_RETRY_BACKOFF_MAX)
+}
+
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -264,12 +315,18 @@ pub mod test_support {
     pub struct RecordingCanceller {
         pub records: Mutex<Vec<Record>>,
         pub fail_runs: Mutex<Vec<String>>,
+        /// The run id of every cancel that failed, once per attempt.
+        pub failed_attempts: Mutex<Vec<String>>,
     }
 
     #[async_trait]
     impl QueuedRunCanceller for RecordingCanceller {
         async fn cancel_queued_run(&self, record: Record) -> EngineResult<()> {
             if self.fail_runs.lock().unwrap().contains(&record.run_id) {
+                self.failed_attempts
+                    .lock()
+                    .unwrap()
+                    .push(record.run_id.clone());
                 return Err(engine_core::error::EngineError::Storage(
                     "journal unavailable".to_string(),
                 ));
@@ -296,5 +353,28 @@ pub mod test_support {
             &HashMap::from([(key.clone(), status.to_string())]),
             Duration::from_secs(60),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_retry_backoff_doubles_to_the_reconciler_interval() {
+        let waits: Vec<u64> = (1..=11)
+            .map(|failures| cancel_retry_backoff(failures).as_secs())
+            .collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
+        assert_eq!(cancel_retry_backoff(u32::MAX), CANCEL_RETRY_BACKOFF_MAX);
+    }
+
+    #[test]
+    fn a_successful_cancel_resets_the_backoff() {
+        assert_eq!(cancel_failed("p-reset", "run-reset").0, 1);
+        assert_eq!(cancel_failed("p-reset", "run-reset").0, 2);
+        cancel_succeeded("p-reset", "run-reset");
+        let (failures, wait) = cancel_failed("p-reset", "run-reset");
+        assert_eq!((failures, wait), (1, CANCEL_RETRY_BACKOFF_MIN));
     }
 }

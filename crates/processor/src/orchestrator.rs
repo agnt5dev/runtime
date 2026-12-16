@@ -111,9 +111,22 @@ const STALE_RETRY_ASSIGNMENT_METADATA_KEYS: &[&str] = &[
     "lease_created_at_ms",
     "lease_timeout_ms",
     engine_core::lease_fence::RUN_META_LEASE_SESSION_HASH,
+    engine_core::lease_fence::RUN_META_LEASE_SESSION_ORDER,
     engine_core::lease_fence::RUN_META_LEASE_ATTEMPT,
     engine_core::lease_fence::RUN_META_GRANT_ID,
     engine_core::lease_fence::RUN_META_GRANT_REQUEST_FINGERPRINT,
+];
+/// Run metadata set when the run started that every retry keeps, with the
+/// run's own value winning over the failure's: where it runs, on whose books,
+/// and which build of the code it was pinned to.
+const RUN_START_METADATA_KEYS: &[&str] = &[
+    "project_id",
+    "workspace_id",
+    "environment_id",
+    "tenant_id",
+    "root_run_id",
+    "priority",
+    "activation_artifact_sha256",
 ];
 const WORKERLESS_PAYLOAD_TOO_LARGE_CODE: &str = "WORKERLESS_PAYLOAD_TOO_LARGE";
 
@@ -531,6 +544,15 @@ pub(crate) fn hydrate_dispatch_source_record(
                 .entry(META_CONTINUATION_B64.to_string())
                 .or_insert_with(|| continuation.clone());
         }
+        // The lift of an instance's held run carries no answer: its new
+        // attempt starts from the run's own input, as a retry does.
+        let lift = hydrated
+            .metadata
+            .get(engine_core::instance::META_INSTANCE_RESUME_LIFT)
+            .is_some_and(|value| value == "true");
+        if lift && hydrated.data.is_empty() && !run.input_data.is_empty() {
+            hydrated.data = Bytes::from(run.input_data);
+        }
         return hydrated;
     }
 
@@ -888,6 +910,9 @@ pub fn build_retry_record(
     // attempt's cause. The projection keeps the run's own history across the
     // retry.
     run_state_machine::strip_runtime_lease_loss_metadata(&mut metadata);
+    // A retry is the same run continuing, not a new start decision for its
+    // instance; only the instance supervisor marks a start.
+    metadata.remove(engine_core::instance::META_INSTANCE_DECISION);
     let mut input_data = Bytes::new();
 
     if let Some(bytes) = existing_run {
@@ -912,6 +937,54 @@ pub fn build_retry_record(
                 metadata
                     .entry("deployment_id".to_string())
                     .or_insert(run.deployment_id);
+            }
+            // An instance's run keeps its instance across retries. A worker's
+            // failure needn't echo the association, and apply_queued rebuilds
+            // the run's metadata from this record, so the run's own copy wins.
+            // So does its start's stamp to keep its events, which its final
+            // end reads to delete or dead-letter them.
+            for key in [
+                engine_core::instance::META_INSTANCE_INBOX_RUN_ID,
+                engine_core::instance::META_INSTANCE_SEQUENCE,
+                engine_core::instance::META_INSTANCE_ITEM_IDS,
+                engine_core::instance_dead_letters::META_INSTANCE_EVENTS_KEPT,
+            ] {
+                match run.metadata.get(key) {
+                    Some(value) => metadata.insert(key.to_string(), value.clone()),
+                    None => metadata.remove(key),
+                };
+            }
+            // What the run's start decided about where and how it runs. A
+            // worker doesn't echo these into its failure, so a retry built
+            // from the failure alone ran its next attempt without them: on
+            // another environment's or tenant's books, off its pinned build.
+            for key in RUN_START_METADATA_KEYS {
+                if let Some(value) = run.metadata.get(*key) {
+                    metadata.insert((*key).to_string(), value.clone());
+                }
+            }
+            // An instance run's start stamps decide every attempt the same
+            // way: without them a tool that waits for approval fails as if
+            // the run couldn't pause, and `ctx.state` writes go to the run
+            // instead of the instance. A stamp the start didn't make means
+            // its mode was off, so it stays off.
+            if run
+                .metadata
+                .contains_key(engine_core::instance::META_INSTANCE_INBOX_RUN_ID)
+            {
+                for key in [
+                    engine_core::tool_policy::META_TOOL_POLICY,
+                    engine_core::instance_state::META_INSTANCE_STATE,
+                    engine_core::instance::META_INSTANCE_KEY,
+                    engine_core::instance::META_INSTANCE_KEY_KIND,
+                    engine_core::instance::META_INSTANCE_THREAD_ID,
+                    "user_id",
+                ] {
+                    match run.metadata.get(key) {
+                        Some(value) => metadata.insert(key.to_string(), value.clone()),
+                        None => metadata.remove(key),
+                    };
+                }
             }
             // Preserve W3C trace context so the retried run stays on the same
             // trace as the original gateway-initiated execution.
@@ -1977,6 +2050,152 @@ mod tests {
     }
 
     #[test]
+    fn a_pushed_lift_is_sent_the_runs_own_input() {
+        let run = Run {
+            run_id: "61676e35-0100-8000-8000-000000000001".to_string(),
+            input_data: br#"{"conversation_id":"api","inbox_items":[]}"#.to_vec(),
+            ..Default::default()
+        };
+        let existing = run.encode_to_vec();
+        let mut lift = make_record("run.resumed", HashMap::new());
+        lift.metadata.insert(
+            engine_core::instance::META_INSTANCE_RESUME_LIFT.to_string(),
+            "true".to_string(),
+        );
+        let hydrated = hydrate_dispatch_source_record(&lift, Some(&existing));
+        assert_eq!(hydrated.data.as_ref(), run.input_data.as_slice());
+        // An answer's resume keeps its answer.
+        let mut answer = make_record_with_data(
+            "run.resumed",
+            HashMap::new(),
+            Bytes::from_static(b"{\"ok\":true}"),
+        );
+        answer.metadata.clear();
+        let hydrated = hydrate_dispatch_source_record(&answer, Some(&existing));
+        assert_eq!(hydrated.data.as_ref(), b"{\"ok\":true}");
+    }
+
+    #[test]
+    fn a_retry_keeps_its_runs_instance_without_the_worker_echoing_it() {
+        let mut run = Run {
+            run_id: "61676e35-0100-8000-8000-000000000001".to_string(),
+            component_name: "support".to_string(),
+            ..Default::default()
+        };
+        for (key, value) in [
+            (
+                engine_core::instance::META_INSTANCE_INBOX_RUN_ID,
+                "inbox::p::e::support::u::1::0",
+            ),
+            (engine_core::instance::META_INSTANCE_SEQUENCE, "3"),
+            (engine_core::instance::META_INSTANCE_ITEM_IDS, "item-1"),
+            (engine_core::instance::META_INSTANCE_DECISION, "start"),
+            (
+                engine_core::instance_dead_letters::META_INSTANCE_EVENTS_KEPT,
+                "true",
+            ),
+        ] {
+            run.metadata.insert(key.to_string(), value.to_string());
+        }
+        // A pull worker's failure carries only what it chose to send.
+        let mut failed_meta = HashMap::new();
+        failed_meta.insert("attempt".to_string(), "0".to_string());
+        failed_meta.insert(
+            engine_core::instance::META_INSTANCE_INBOX_RUN_ID.to_string(),
+            "inbox::forged".to_string(),
+        );
+        let failed = make_record("run.failed", failed_meta);
+        let retry = build_retry_record(&failed, Some(&run.encode_to_vec()), 1, 3);
+        assert_eq!(
+            retry
+                .metadata
+                .get(engine_core::instance::META_INSTANCE_INBOX_RUN_ID)
+                .map(String::as_str),
+            Some("inbox::p::e::support::u::1::0")
+        );
+        assert_eq!(
+            retry
+                .metadata
+                .get(engine_core::instance::META_INSTANCE_ITEM_IDS)
+                .map(String::as_str),
+            Some("item-1")
+        );
+        assert!(engine_core::instance_dead_letters::events_kept(
+            &retry.metadata
+        ));
+        assert!(!retry
+            .metadata
+            .contains_key(engine_core::instance::META_INSTANCE_DECISION));
+    }
+
+    #[test]
+    fn a_retry_runs_with_what_its_start_decided() {
+        use engine_core::instance::{
+            META_INSTANCE_INBOX_RUN_ID, META_INSTANCE_KEY, META_INSTANCE_KEY_KIND,
+            META_INSTANCE_THREAD_ID,
+        };
+        use engine_core::instance_state::META_INSTANCE_STATE;
+        use engine_core::tool_policy::META_TOOL_POLICY;
+
+        // A worker's failure echoes its assignment's budget, not the start's
+        // stamps, and may carry a caller's user id the instance isn't keyed by.
+        let mut failed_meta = HashMap::new();
+        failed_meta.insert("attempt".to_string(), "0".to_string());
+        failed_meta.insert("max_attempts".to_string(), "3".to_string());
+        failed_meta.insert("user_id".to_string(), "caller".to_string());
+        failed_meta.insert("environment_id".to_string(), "env-from-failure".to_string());
+        let failed = make_record("run.failed", failed_meta);
+
+        let mut run_meta = HashMap::new();
+        for (key, value) in [
+            (
+                META_INSTANCE_INBOX_RUN_ID,
+                "inbox::p::d::triager::acme/api::1::1",
+            ),
+            (META_TOOL_POLICY, "confirmation_only"),
+            (META_INSTANCE_STATE, "durable"),
+            (META_INSTANCE_KEY, "acme/api"),
+            (META_INSTANCE_KEY_KIND, "resource"),
+            (META_INSTANCE_THREAD_ID, "7"),
+            ("project_id", "p"),
+            ("workspace_id", "w"),
+            ("environment_id", "env-start"),
+            ("tenant_id", "t"),
+            ("root_run_id", "r1"),
+            ("priority", "5"),
+            ("activation_artifact_sha256", "sha-pinned"),
+        ] {
+            run_meta.insert(key.to_string(), value.to_string());
+        }
+        let run = |metadata: HashMap<String, String>| {
+            Run {
+                project_id: "p".to_string(),
+                run_id: "r1".to_string(),
+                status: "started".to_string(),
+                component_name: "triager".to_string(),
+                component_type: "agent".to_string(),
+                deployment_id: "d".to_string(),
+                metadata,
+                ..Default::default()
+            }
+            .encode_to_vec()
+        };
+
+        let retry = build_retry_record(&failed, Some(&run(run_meta.clone())), 1, 3);
+        for (key, value) in &run_meta {
+            assert_eq!(retry.metadata.get(key), Some(value), "{key}");
+        }
+        // A `resource` instance names no user, whatever the caller sent.
+        assert!(!retry.metadata.contains_key("user_id"));
+
+        // A start made with the tool policy off has no stamp, and its retry
+        // stays off.
+        run_meta.remove(META_TOOL_POLICY);
+        let retry = build_retry_record(&failed, Some(&run(run_meta)), 1, 3);
+        assert!(!retry.metadata.contains_key(META_TOOL_POLICY));
+    }
+
+    #[test]
     fn build_retry_record_restores_workerless_target_metadata_from_run() {
         let mut failed_meta = HashMap::new();
         failed_meta.insert("attempt".to_string(), "0".to_string());
@@ -1993,6 +2212,12 @@ mod tests {
         for key in STALE_RETRY_ASSIGNMENT_METADATA_KEYS {
             failed_meta.insert((*key).to_string(), format!("stale-{key}"));
         }
+        // Named, not taken from the list: the previous lease's session order
+        // must not reach the retry, whatever the list says.
+        failed_meta.insert(
+            "lease_session_order".to_string(),
+            "1000:routing:stale-hash".to_string(),
+        );
         failed_meta.insert(
             "workerless_endpoint".to_string(),
             "https://replacement.example".to_string(),
@@ -2141,6 +2366,10 @@ mod tests {
                 "retry must not retain stale assignment metadata key {key}"
             );
         }
+        assert!(
+            !retry.metadata.contains_key("lease_session_order"),
+            "retry must not retain the previous lease's session order"
+        );
         let unleased_assignment = build_assigned_record(&retry, None);
         for key in STALE_RETRY_ASSIGNMENT_METADATA_KEYS {
             assert!(

@@ -2,6 +2,10 @@
 
 use std::path::Path;
 use std::sync::OnceLock;
+use std::time::Duration;
+
+use engine_core::journal_durability::JournalDurability;
+use engine_core::journal_sync::{JournalSyncSettings, SYNC_INTERVAL_ENV, SYNC_MAX_LAG_ENV};
 
 use opentelemetry::metrics::Gauge;
 use opentelemetry::KeyValue;
@@ -10,6 +14,9 @@ use serde::Serialize;
 pub const DURABILITY_PROFILE_ENV: &str = "AGNT5_DURABILITY_PROFILE";
 pub const BREAK_GLASS_ACK_ENV: &str = "AGNT5_DURABILITY_BREAK_GLASS_ACK";
 pub const BREAK_GLASS_ACK_VALUE: &str = "I_ACKNOWLEDGE_DURABILITY_DEGRADATION";
+/// Release gate for pause results by reference: when on, the runtime offers
+/// workers `resume_state_by_reference_v1`. Default off.
+pub const PAUSE_BY_REFERENCE_ENABLED_ENV: &str = "AGNT5_RUNTIME_PAUSE_BY_REFERENCE_ENABLED";
 pub const DURABILITY_DEGRADED_REASONS: [&str; 4] = [
     "journal_fsync_disabled",
     "durability_storage_ephemeral",
@@ -65,6 +72,17 @@ impl DurabilityProfile {
 
 /// Prevent a production deployment marker from silently falling back to the
 /// development durability contract when profile wiring drifts.
+///
+/// The managed runtime's entry points (engine, coordinator, gateway) run this
+/// at startup, so it also refuses an unreadable
+/// `AGNT5_RUNTIME_PAUSE_BY_REFERENCE_ENABLED` instead of letting a typo leave
+/// the capability silently off. `server` runs no profile check; there an
+/// unreadable value just offers nothing.
+///
+/// It also refuses an unknown `AGNT5_JOURNAL_DURABILITY` and journal sync
+/// settings that are not whole milliseconds: a typo must not leave a node at
+/// a level or a loss window nobody chose. The production profile also bounds
+/// the background sync (see [`validate_journal_sync`]).
 pub fn validate_environment_profile(
     environment: &str,
     profile: DurabilityProfile,
@@ -74,6 +92,49 @@ pub fn validate_environment_profile(
     {
         return Err(format!(
             "AGNT5_ENVIRONMENT=production requires {DURABILITY_PROFILE_ENV}=production or break-glass"
+        ));
+    }
+    JournalDurability::from_env()?;
+    validate_journal_sync(profile, &JournalSyncSettings::from_env()?)?;
+    pause_by_reference_flag().clone().map(|_| ())
+}
+
+/// The longest background sync interval the production profile accepts.
+pub const PRODUCTION_MAX_SYNC_INTERVAL: Duration = Duration::from_secs(1);
+/// The longest lag past the interval the production profile accepts. A
+/// power loss can take at most interval plus lag of confirmed writes, so
+/// together they bound that window at two seconds.
+pub const PRODUCTION_MAX_SYNC_LAG: Duration = Duration::from_secs(1);
+
+/// The production profile accepts the replicated level only with a bounded
+/// background sync: it refuses a journal whose unsynced writes would never
+/// be synced in the background, or wait longer than a second for it, or a
+/// lag bound above a second.
+pub fn validate_journal_sync(
+    profile: DurabilityProfile,
+    settings: &JournalSyncSettings,
+) -> Result<(), String> {
+    if profile != DurabilityProfile::Production {
+        return Ok(());
+    }
+    if settings.interval.is_zero() {
+        return Err(format!(
+            "production durability profile requires a background journal sync; \
+             {SYNC_INTERVAL_ENV}=0 turns it off"
+        ));
+    }
+    if settings.interval > PRODUCTION_MAX_SYNC_INTERVAL {
+        return Err(format!(
+            "production durability profile allows {SYNC_INTERVAL_ENV} up to {} ms; got {} ms",
+            PRODUCTION_MAX_SYNC_INTERVAL.as_millis(),
+            settings.interval.as_millis()
+        ));
+    }
+    if settings.max_lag > PRODUCTION_MAX_SYNC_LAG {
+        return Err(format!(
+            "production durability profile allows {SYNC_MAX_LAG_ENV} up to {} ms; got {} ms",
+            PRODUCTION_MAX_SYNC_LAG.as_millis(),
+            settings.max_lag.as_millis()
         ));
     }
     Ok(())
@@ -182,12 +243,33 @@ pub struct DurabilityStatus {
     pub supported_protocol_capabilities: Vec<String>,
     pub required_protocol_capabilities: Vec<String>,
     pub degraded_reasons: Vec<String>,
+    /// The level a write that does not ask for one is confirmed at.
+    pub journal_durability: &'static str,
+    /// How often journals sync unsynced writes in the background; 0 is off.
+    pub journal_sync_interval_ms: u64,
+    /// How far past the interval the oldest unsynced write may get before
+    /// writers sync on their own. Interval plus this bounds what a power
+    /// loss of every confirming node can take.
+    pub journal_sync_max_lag_ms: u64,
+}
+
+/// The journal level and sync settings this process runs with, as startup
+/// validated them.
+fn journal_settings() -> (&'static str, u64, u64) {
+    let sync = JournalSyncSettings::from_env().unwrap_or_default();
+    (
+        JournalDurability::runtime_default().as_str(),
+        sync.interval.as_millis() as u64,
+        sync.max_lag.as_millis() as u64,
+    )
 }
 
 impl DurabilityStatus {
     /// Gateway-only processes publish the profile and protocol contract while
     /// leaving engine-owned storage/quorum validation explicitly unearned.
     pub fn remote_engine(profile: DurabilityProfile) -> Self {
+        let (journal_durability, journal_sync_interval_ms, journal_sync_max_lag_ms) =
+            journal_settings();
         Self {
             profile,
             startup_validated: false,
@@ -196,6 +278,9 @@ impl DurabilityStatus {
             supported_protocol_capabilities: supported_protocol_capabilities(),
             required_protocol_capabilities: profile.required_protocol_capabilities(),
             degraded_reasons: Vec::new(),
+            journal_durability,
+            journal_sync_interval_ms,
+            journal_sync_max_lag_ms,
         }
     }
 
@@ -210,7 +295,14 @@ pub fn evaluate_durability_profile(
     break_glass_ack: Option<&str>,
 ) -> Result<DurabilityStatus, String> {
     let mut degraded_reasons = Vec::new();
-    if !inputs.sync_writes {
+    let (journal_durability, journal_sync_interval_ms, journal_sync_max_lag_ms) =
+        journal_settings();
+    // A `replicated` default with the background sync off never syncs most
+    // writes either: they reach the disk only with a later synced write, a
+    // clean close or the kernel's own writeback.
+    let never_syncs = journal_durability == JournalDurability::Replicated.as_str()
+        && journal_sync_interval_ms == 0;
+    if !inputs.sync_writes || never_syncs {
         degraded_reasons.push("journal_fsync_disabled".to_string());
     }
     if is_ephemeral_data_path(inputs.data_dir) {
@@ -235,6 +327,9 @@ pub fn evaluate_durability_profile(
     }
 
     Ok(DurabilityStatus {
+        journal_durability,
+        journal_sync_interval_ms,
+        journal_sync_max_lag_ms,
         profile,
         startup_validated: true,
         production_guarantees_eligible: profile == DurabilityProfile::Production,
@@ -270,10 +365,60 @@ pub fn durability_protocol_capabilities() -> Vec<String> {
 /// Every worker protocol capability this runtime negotiates: the durability
 /// set plus additive optimizations a worker may opt into.
 pub fn supported_protocol_capabilities() -> Vec<String> {
+    protocol_capabilities_offered(
+        pause_by_reference_enabled(),
+        engine_core::pull_dispatch::lease_revocations_enabled(),
+    )
+}
+
+fn protocol_capabilities_offered(pause_by_reference: bool, lease_revocations: bool) -> Vec<String> {
     let mut capabilities = durability_protocol_capabilities();
     capabilities.push(engine_core::activation::PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY.to_string());
     capabilities.push(engine_core::activation::SERVER_SLOT_SCALING_V1_CAPABILITY.to_string());
+    // Supported whatever AGNT5_TOOL_POLICY_MODE says: it means only that this
+    // runtime has the two policy outcomes and CommitApprovalWait.
+    capabilities.push(engine_core::activation::TOOL_POLICY_V1_CAPABILITY.to_string());
+    // Off, new sessions stop negotiating it, and the runtime also stops
+    // publishing revocations, so sessions that negotiated it already see none.
+    if lease_revocations {
+        capabilities.push(engine_core::activation::LEASE_REVOCATIONS_V1_CAPABILITY.to_string());
+    }
+    // The flag gates only the offer. Nothing the runtime serves to resume a
+    // paused run depends on it, so turning it off strands no run paused while
+    // it was on; later sessions just stop negotiating it.
+    if pause_by_reference {
+        capabilities
+            .push(engine_core::activation::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY.to_string());
+    }
     capabilities
+}
+
+/// Whether the runtime offers `resume_state_by_reference_v1`, read once per
+/// process. An unreadable value offers nothing here; the managed runtime's
+/// startup refuses it through [`validate_environment_profile`].
+pub fn pause_by_reference_enabled() -> bool {
+    matches!(pause_by_reference_flag(), Ok(true))
+}
+
+fn pause_by_reference_flag() -> &'static Result<bool, String> {
+    static FLAG: OnceLock<Result<bool, String>> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        parse_pause_by_reference_enabled(
+            std::env::var(PAUSE_BY_REFERENCE_ENABLED_ENV)
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn parse_pause_by_reference_enabled(value: Option<&str>) -> Result<bool, String> {
+    match value.unwrap_or("false").trim() {
+        "true" | "1" => Ok(true),
+        "false" | "0" | "" => Ok(false),
+        other => Err(format!(
+            "invalid {PAUSE_BY_REFERENCE_ENABLED_ENV}: {other} (expected true, false, 1 or 0)"
+        )),
+    }
 }
 
 fn is_ephemeral_data_path(path: &Path) -> bool {
@@ -406,12 +551,20 @@ mod tests {
                 "write_quorum_below_majority",
             ]
         );
-        assert_eq!(supported_protocol_capabilities().len(), 4);
+        assert_eq!(protocol_capabilities_offered(false, false).len(), 5);
+        assert_eq!(protocol_capabilities_offered(false, true).len(), 6);
+        assert!(protocol_capabilities_offered(false, true)
+            .contains(&engine_core::activation::LEASE_REVOCATIONS_V1_CAPABILITY.to_string()));
+        assert!(!DurabilityProfile::Production
+            .required_protocol_capabilities()
+            .contains(&engine_core::activation::LEASE_REVOCATIONS_V1_CAPABILITY.to_string()));
+        assert!(protocol_capabilities_offered(false, false)
+            .contains(&engine_core::activation::TOOL_POLICY_V1_CAPABILITY.to_string()));
         assert_eq!(durability_protocol_capabilities().len(), 2);
-        assert!(supported_protocol_capabilities().contains(
+        assert!(protocol_capabilities_offered(false, false).contains(
             &engine_core::activation::PULL_COMPLETION_LIFECYCLE_V1_CAPABILITY.to_string()
         ));
-        assert!(supported_protocol_capabilities()
+        assert!(protocol_capabilities_offered(false, false)
             .contains(&engine_core::activation::SERVER_SLOT_SCALING_V1_CAPABILITY.to_string()));
         assert!(!DurabilityProfile::Production
             .required_protocol_capabilities()
@@ -434,5 +587,89 @@ mod tests {
         assert!(
             validate_environment_profile("development", DurabilityProfile::Development).is_ok()
         );
+    }
+
+    #[test]
+    fn pause_by_reference_capability_is_offered_only_with_the_flag_on() {
+        let by_reference =
+            engine_core::activation::RESUME_STATE_BY_REFERENCE_V1_CAPABILITY.to_string();
+        assert_eq!(by_reference, "resume_state_by_reference_v1");
+
+        let off = protocol_capabilities_offered(false, false);
+        assert!(!off.contains(&by_reference));
+        assert_eq!(off.len(), 5);
+
+        let on = protocol_capabilities_offered(true, false);
+        assert!(on.contains(&by_reference));
+        assert_eq!(on.len(), 6);
+        // The flag adds the offer and changes nothing else.
+        assert_eq!(&on[..5], &off[..]);
+
+        // Never a durability requirement: an old SDK that doesn't ask for it
+        // keeps today's pause.
+        for profile in [
+            DurabilityProfile::Development,
+            DurabilityProfile::Production,
+            DurabilityProfile::BreakGlass,
+        ] {
+            assert!(!profile
+                .required_protocol_capabilities()
+                .contains(&by_reference));
+        }
+    }
+
+    #[test]
+    fn the_production_profile_bounds_the_background_journal_sync() {
+        let settings = |interval: &str| JournalSyncSettings::parse(Some(interval), None).unwrap();
+        for profile in [
+            DurabilityProfile::Development,
+            DurabilityProfile::BreakGlass,
+            DurabilityProfile::Production,
+        ] {
+            assert!(validate_journal_sync(profile, &settings("10")).is_ok());
+            assert!(validate_journal_sync(profile, &settings("1000")).is_ok());
+        }
+        for interval in ["0", "1001"] {
+            let error = validate_journal_sync(DurabilityProfile::Production, &settings(interval))
+                .unwrap_err();
+            assert!(error.contains(SYNC_INTERVAL_ENV), "{error}");
+            assert!(
+                validate_journal_sync(DurabilityProfile::Development, &settings(interval)).is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn the_production_profile_bounds_the_journal_sync_lag() {
+        let settings = |lag: &str| JournalSyncSettings::parse(Some("10"), Some(lag)).unwrap();
+        assert!(validate_journal_sync(DurabilityProfile::Production, &settings("1000")).is_ok());
+        let error =
+            validate_journal_sync(DurabilityProfile::Production, &settings("1001")).unwrap_err();
+        assert!(error.contains(SYNC_MAX_LAG_ENV), "{error}");
+        assert!(validate_journal_sync(DurabilityProfile::Development, &settings("1001")).is_ok());
+    }
+
+    #[test]
+    fn the_status_reports_the_lag_bound() {
+        let status = DurabilityStatus::development_default();
+        let expected = JournalSyncSettings::from_env().unwrap_or_default();
+        assert_eq!(
+            status.journal_sync_max_lag_ms,
+            expected.max_lag.as_millis() as u64
+        );
+    }
+
+    #[test]
+    fn pause_by_reference_flag_defaults_off_and_rejects_unknown_values() {
+        assert_eq!(parse_pause_by_reference_enabled(None), Ok(false));
+        assert_eq!(parse_pause_by_reference_enabled(Some("")), Ok(false));
+        assert_eq!(parse_pause_by_reference_enabled(Some("false")), Ok(false));
+        assert_eq!(parse_pause_by_reference_enabled(Some("0")), Ok(false));
+        assert_eq!(parse_pause_by_reference_enabled(Some("true")), Ok(true));
+        assert_eq!(parse_pause_by_reference_enabled(Some(" 1 ")), Ok(true));
+        for invalid in ["yes", "on", "TRUE", "enabled"] {
+            let error = parse_pause_by_reference_enabled(Some(invalid)).unwrap_err();
+            assert!(error.contains(PAUSE_BY_REFERENCE_ENABLED_ENV), "{error}");
+        }
     }
 }

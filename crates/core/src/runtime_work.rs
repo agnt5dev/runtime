@@ -30,14 +30,15 @@ pub enum WorkKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct WorkLease {
     pub owner: String,
     pub expires_at_ms: i64,
 }
 
+/// The most bytes a runtime work item's project, run or work id may hold.
+pub const MAX_WORK_IDENTITY_BYTES: usize = 256;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RuntimeWork {
     pub partition_id: u32,
     pub project_id: String,
@@ -79,7 +80,7 @@ impl RuntimeWork {
             }
         }
         for value in [&self.project_id, &self.run_id, &self.work_id] {
-            if value.is_empty() || value.len() > 256 || value.contains('\0') {
+            if value.is_empty() || value.len() > MAX_WORK_IDENTITY_BYTES || value.contains('\0') {
                 return Err(invalid("invalid runtime work identity"));
             }
         }

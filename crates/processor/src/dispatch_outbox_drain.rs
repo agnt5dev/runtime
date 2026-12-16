@@ -37,8 +37,11 @@ use tokio::time::{interval, Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+mod row_headers;
+
 use crate::orchestrator::DispatchEnvelope;
 use crate::{DISPATCH_OUTBOX_PARTITION_ID_META, DISPATCH_OUTBOX_QUEUED_OFFSET_META};
+use row_headers::{RowHeader, RowHeaders};
 
 const DEFAULT_DISPATCH_OUTBOX_DRAIN_INTERVAL: Duration = Duration::from_millis(100);
 const DISPATCH_OUTBOX_SCAN_LIMIT: usize = 512;
@@ -48,6 +51,7 @@ const DEFAULT_DISPATCH_MAX_INFLIGHT: usize = 128;
 const DEFAULT_DISPATCH_ROUTE_SHARE_DIVISOR: usize = 4;
 const DISPATCH_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(60);
 const DISPATCH_OUTBOX_DRAIN_INTERVAL_MS_ENV: &str = "AGNT5_DISPATCH_OUTBOX_DRAIN_INTERVAL_MS";
+const DISPATCH_OUTBOX_HEADER_CACHE_ROWS_ENV: &str = "AGNT5_DISPATCH_OUTBOX_HEADER_CACHE_ROWS";
 const DISPATCH_OUTBOX_MAX_IN_FLIGHT_ENV: &str = "AGNT5_DISPATCH_OUTBOX_MAX_INFLIGHT_PER_PARTITION";
 const DISPATCH_OUTBOX_MAX_IN_FLIGHT_PER_ROUTE_ENV: &str =
     "AGNT5_DISPATCH_OUTBOX_MAX_INFLIGHT_PER_ROUTE";
@@ -240,11 +244,11 @@ impl DecodedDispatchOutboxEntry {
 /// Preserve FIFO within each route while rotating among the routes represented
 /// in a scanned page. Low-offset bursts can no longer consume every free slot
 /// before another healthy route is considered.
-fn fair_route_order(entries: Vec<DecodedDispatchOutboxEntry>) -> Vec<DecodedDispatchOutboxEntry> {
+fn fair_route_order<T>(entries: Vec<T>, route_of: impl Fn(&T) -> DispatchRouteKey) -> Vec<T> {
     let mut route_indexes = HashMap::<DispatchRouteKey, usize>::new();
-    let mut routes = Vec::<VecDeque<DecodedDispatchOutboxEntry>>::new();
+    let mut routes = Vec::<VecDeque<T>>::new();
     for entry in entries {
-        let route = entry.route_key();
+        let route = route_of(&entry);
         let route_index = if let Some(index) = route_indexes.get(&route) {
             *index
         } else {
@@ -269,6 +273,20 @@ fn fair_route_order(entries: Vec<DecodedDispatchOutboxEntry>) -> Vec<DecodedDisp
             return ordered;
         }
     }
+}
+
+/// A row the drainer may dispatch this tick. Its header orders and gates it;
+/// its body is decoded in full only when it is dispatched, unless the drainer
+/// had to decode it already to learn the header.
+struct ScannedRow {
+    token: OutboxEntryToken,
+    header: RowHeader,
+    body: ScannedRowBody,
+}
+
+enum ScannedRowBody {
+    Raw(DispatchOutboxEntry),
+    Decoded(Box<DecodedDispatchOutboxEntry>),
 }
 
 #[derive(Debug)]
@@ -326,6 +344,12 @@ fn dispatch_outbox_max_in_flight_per_route(max_in_flight: usize) -> usize {
         .unwrap_or(isolation_default)
         .min(max_in_flight.max(1))
         .max(1)
+}
+
+/// Rows whose headers one partition's drainer remembers; zero turns the
+/// cache off, so every row is decoded on each visit as it used to be.
+fn dispatch_outbox_header_cache_rows() -> usize {
+    env_usize(DISPATCH_OUTBOX_HEADER_CACHE_ROWS_ENV).unwrap_or(row_headers::DEFAULT_MAX_ROWS)
 }
 
 fn dispatch_outbox_drain_interval() -> Duration {
@@ -419,9 +443,29 @@ pub fn outbox_row_for_retirement(
     ))
 }
 
+/// What a drainer running in a test's task did, for tests that bound its
+/// decode work or check the order it dispatches in.
+#[cfg(test)]
+#[derive(Default)]
+struct DrainProbe {
+    decodes: std::sync::atomic::AtomicU64,
+    spawned: std::sync::Mutex<Vec<String>>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static PROBE: Arc<DrainProbe>;
+}
+
 fn decode_entry(
     entry: DispatchOutboxEntry,
 ) -> Result<DecodedDispatchOutboxEntry, DecodeEntryError> {
+    #[cfg(test)]
+    let _ = PROBE.try_with(|probe| {
+        probe
+            .decodes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    });
     let DispatchOutboxEntry {
         token,
         partition_id,
@@ -976,13 +1020,21 @@ async fn dispatch_entry<M: DispatchOutboxStore + ?Sized + 'static>(
             &status,
         );
         if let Err(error) = canceller.cancel_queued_run(cancelled).await {
+            // The run can never start, so nothing waits on this cancel. A
+            // cancel that keeps failing backs off rather than retrying on the
+            // short dispatch timer, which once logged several times a second.
+            let (failures, backoff) =
+                crate::retired_deployments::cancel_failed(&entry.project_id, &entry.run_id);
             warn!(
                 error = %error,
                 run_id = %entry.run_id,
+                failures,
+                retry_in_ms = backoff.as_millis() as u64,
                 "failed to cancel a queued run of a retired deployment; keeping row"
             );
-            return Some(retry_after());
+            return Some(Instant::now() + backoff);
         }
+        crate::retired_deployments::cancel_succeeded(&entry.project_id, &entry.run_id);
         crate::metrics::record_dispatch_outbox_guardrail(
             &record,
             entry.partition_id,
@@ -1394,6 +1446,81 @@ async fn wait_for_drain_wake(tick: &mut Interval, wake: &Notify) -> DrainWakeRea
     }
 }
 
+/// Dead-letters a row whose value cannot be decoded, then deletes it.
+async fn quarantine_malformed_row<M: DispatchOutboxStore + ?Sized>(
+    store: &M,
+    segment: Arc<dyn Segment>,
+    cache: Option<Arc<RecordCache>>,
+    error: DecodeEntryError,
+) {
+    let DecodeEntryError::MalformedValue {
+        token,
+        partition_id,
+        project_id,
+        queued_offset,
+        run_id,
+        reason,
+    } = error;
+    warn!(
+        reason = %reason,
+        partition_id,
+        project_id = %project_id,
+        queued_offset,
+        run_id = %run_id,
+        "dead-lettering malformed dispatch outbox row"
+    );
+    if dead_letter_malformed_entry(
+        segment,
+        cache,
+        partition_id,
+        project_id.clone(),
+        queued_offset,
+        run_id.clone(),
+        reason,
+    )
+    .await
+    {
+        if let Err(error) = delete_raw_entry(store, token).await {
+            warn!(
+                error = %error,
+                partition_id,
+                project_id = %project_id,
+                queued_offset,
+                run_id = %run_id,
+                "failed to delete raw malformed dispatch outbox row"
+            );
+        }
+    }
+}
+
+/// Full decodes and malformed rows in one drain tick.
+#[derive(Default)]
+struct DecodeTally {
+    full: u64,
+    malformed: u64,
+}
+
+/// Decodes a row in full, or dead-letters and deletes it if it cannot be.
+async fn decode_or_quarantine<M: DispatchOutboxStore + ?Sized>(
+    entry: DispatchOutboxEntry,
+    store: &M,
+    segment: &Arc<dyn Segment>,
+    cache: &Option<Arc<RecordCache>>,
+    tally: &mut DecodeTally,
+) -> Option<DecodedDispatchOutboxEntry> {
+    match decode_entry(entry) {
+        Ok(entry) => {
+            tally.full += 1;
+            Some(entry)
+        }
+        Err(error) => {
+            tally.malformed += 1;
+            quarantine_malformed_row(store, segment.clone(), cache.clone(), error).await;
+            None
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_partition_dispatch_outbox_drainer<M: DispatchOutboxStore + ?Sized + 'static>(
     partition_id: u32,
@@ -1426,6 +1553,7 @@ pub async fn run_partition_dispatch_outbox_drainer<M: DispatchOutboxStore + ?Siz
     let mut route_in_flight: HashMap<DispatchRouteKey, usize> = HashMap::new();
     let mut route_deferred_until: HashMap<DispatchRouteKey, Instant> = HashMap::new();
     let mut scan_cursor: Option<DispatchOutboxCursor> = None;
+    let mut row_headers = RowHeaders::new(dispatch_outbox_header_cache_rows());
     let mut last_tick_at: Option<Instant> = None;
 
     loop {
@@ -1498,6 +1626,7 @@ pub async fn run_partition_dispatch_outbox_drainer<M: DispatchOutboxStore + ?Siz
                         "skipped_replay_not_ready",
                     );
                     debug!(partition_id, "skipping dispatch outbox drain: startup replay not complete");
+                    row_headers.clear();
                     continue;
                 }
                 if !*is_leader_rx.borrow() {
@@ -1507,6 +1636,10 @@ pub async fn run_partition_dispatch_outbox_drainer<M: DispatchOutboxStore + ?Siz
                         "skipped_not_leader",
                     );
                     debug!(partition_id, "skipping dispatch outbox drain: not leader");
+                    // Another leader may drain and rewrite rows meanwhile. The
+                    // fingerprints would catch that, but the memory is better
+                    // freed.
+                    row_headers.clear();
                     continue;
                 }
                 if in_flight.len() >= max_in_flight {
@@ -1524,6 +1657,7 @@ pub async fn run_partition_dispatch_outbox_drainer<M: DispatchOutboxStore + ?Siz
                     continue;
                 }
 
+                let starts_sweep = scan_cursor.is_none();
                 let list_start = Instant::now();
                 let raw = match DispatchOutboxStore::scan_dispatch_intents(
                     store.as_ref(),
@@ -1540,6 +1674,11 @@ pub async fn run_partition_dispatch_outbox_drainer<M: DispatchOutboxStore + ?Siz
                             "success",
                             list_start,
                         );
+                        // Only a scan that ran starts a sweep: a failed one
+                        // saw no rows, and would make the next forget them all.
+                        if starts_sweep {
+                            row_headers.start_sweep();
+                        }
                         raw
                     }
                     Err(error) => {
@@ -1562,7 +1701,10 @@ pub async fn run_partition_dispatch_outbox_drainer<M: DispatchOutboxStore + ?Siz
                 let next_scan_cursor = (scan_len == DISPATCH_OUTBOX_SCAN_LIMIT)
                     .then(|| DispatchOutboxCursor::after(raw.last().expect("non-empty full page")));
                 scan_cursor = next_scan_cursor;
-                let mut decoded = Vec::new();
+                let mut rows = Vec::new();
+                let mut tally = DecodeTally::default();
+                let mut header_cached = 0_u64;
+                let mut header_cache_full = 0_u64;
                 let now_ns = now_unix_ns();
                 let mut oldest_age_ms = 0;
                 let mut skipped_in_flight = 0_u64;
@@ -1570,7 +1712,6 @@ pub async fn run_partition_dispatch_outbox_drainer<M: DispatchOutboxStore + ?Siz
                 let mut skipped_capacity = 0_u64;
                 let mut skipped_route_limit = 0_u64;
                 let mut malformed_key = 0_u64;
-                let mut malformed_value = 0_u64;
 
                 for scan_entry in raw {
                     let entry = match scan_entry {
@@ -1591,6 +1732,7 @@ pub async fn run_partition_dispatch_outbox_drainer<M: DispatchOutboxStore + ?Siz
                             continue;
                         }
                     };
+                    row_headers.saw(&entry.token);
                     if in_flight.contains(&entry.token) {
                         skipped_in_flight += 1;
                         continue;
@@ -1602,94 +1744,110 @@ pub async fn run_partition_dispatch_outbox_drainer<M: DispatchOutboxStore + ?Siz
                         }
                     }
 
-                    match decode_entry(entry) {
-                        Ok(entry) => {
-                            oldest_age_ms = oldest_age_ms
-                                .max(age_ms_from_ns(now_ns, entry.source_record.timestamp_ns));
-                            deferred_until.remove(&entry.token);
-                            decoded.push(entry);
+                    let fingerprint = row_headers::fingerprint(&entry.payload);
+                    let row = if let Some(header) = row_headers.get(&entry.token, fingerprint) {
+                        header_cached += 1;
+                        ScannedRow {
+                            token: entry.token.clone(),
+                            header,
+                            body: ScannedRowBody::Raw(entry),
                         }
-                        Err(DecodeEntryError::MalformedValue {
-                            token,
-                            partition_id: row_partition_id,
-                            project_id,
-                            queued_offset,
-                            run_id,
-                            reason,
-                        }) => {
-                            malformed_value += 1;
-                            warn!(
-                                reason = %reason,
-                                run_id = %run_id,
-                                "dead-lettering malformed dispatch outbox row"
-                            );
-                            if dead_letter_malformed_entry(
-                                segment.clone(),
-                                cache.clone(),
-                                row_partition_id,
-                                project_id.clone(),
-                                queued_offset,
-                                run_id.clone(),
-                                reason,
-                            )
-                            .await
-                            {
-                                if let Err(error) = delete_raw_entry(store.as_ref(), token).await {
-                                    warn!(
-                                        error = %error,
-                                        run_id = %run_id,
-                                        "failed to delete raw malformed dispatch outbox row"
-                                    );
-                                }
-                            }
+                    } else {
+                        let Some(entry) = decode_or_quarantine(
+                            entry,
+                            store.as_ref(),
+                            &segment,
+                            &cache,
+                            &mut tally,
+                        )
+                        .await
+                        else {
+                            continue;
+                        };
+                        let (header, remembered) = row_headers.insert(&entry, fingerprint);
+                        if remembered == row_headers::Remembered::Full {
+                            header_cache_full += 1;
                         }
-                    }
+                        ScannedRow {
+                            token: entry.token.clone(),
+                            header,
+                            body: ScannedRowBody::Decoded(Box::new(entry)),
+                        }
+                    };
+                    oldest_age_ms = oldest_age_ms
+                        .max(age_ms_from_ns(now_ns, row.header.source_timestamp_ns));
+                    deferred_until.remove(&row.token);
+                    rows.push(row);
                 }
 
-                let decoded_len = decoded.len();
+                let rows_len = rows.len();
                 let now_ms = now_ns / 1_000_000;
                 // A persisted retry on any row cools down the whole route.
                 // Build this map before spawning so later rows in the page
                 // cannot sneak around an earlier route failure after restart.
-                for entry in &decoded {
-                    if entry.next_attempt_at_ms <= now_ms {
+                for row in &rows {
+                    if row.header.next_attempt_at_ms <= now_ms {
                         continue;
                     }
                     let until = now
                         + Duration::from_millis(
-                            entry.next_attempt_at_ms.saturating_sub(now_ms) as u64,
+                            row.header.next_attempt_at_ms.saturating_sub(now_ms) as u64,
                         )
                         .min(DISPATCH_OUTBOX_DELAYED_RECHECK_MAX);
-                    deferred_until.insert(entry.token.clone(), until);
+                    deferred_until.insert(row.token.clone(), until);
                     route_deferred_until
-                        .entry(entry.route_key())
+                        .entry(DispatchRouteKey::clone(&row.header.route))
                         .and_modify(|current| *current = (*current).max(until))
                         .or_insert(until);
                 }
-                let decoded = fair_route_order(decoded);
+                let rows = fair_route_order(rows, |row| DispatchRouteKey::clone(&row.header.route));
                 let mut dispatched = 0_u64;
-                for (idx, entry) in decoded.into_iter().enumerate() {
+                for (idx, row) in rows.into_iter().enumerate() {
                     if in_flight.len() >= max_in_flight {
-                        skipped_capacity += decoded_len.saturating_sub(idx) as u64;
+                        skipped_capacity += rows_len.saturating_sub(idx) as u64;
                         break;
                     }
-                    let route = entry.route_key();
+                    let route: &DispatchRouteKey = &row.header.route;
                     if deferred_until
-                        .get(&entry.token)
+                        .get(&row.token)
                         .is_some_and(|until| *until > now)
                         || route_deferred_until
-                            .get(&route)
+                            .get(route)
                             .is_some_and(|until| *until > now)
                     {
                         skipped_deferred += 1;
                         continue;
                     }
-                    if route_in_flight.get(&route).copied().unwrap_or_default()
+                    if route_in_flight.get(route).copied().unwrap_or_default()
                         >= max_in_flight_per_route
                     {
                         skipped_route_limit += 1;
                         continue;
                     }
+                    // Only a row that is dispatched needs its request and
+                    // record; rows of full routes stay undecoded.
+                    let route = route.clone();
+                    let entry = match row.body {
+                        ScannedRowBody::Decoded(entry) => *entry,
+                        ScannedRowBody::Raw(raw) => {
+                            match decode_or_quarantine(
+                                raw,
+                                store.as_ref(),
+                                &segment,
+                                &cache,
+                                &mut tally,
+                            )
+                            .await
+                            {
+                                Some(entry) => entry,
+                                None => continue,
+                            }
+                        }
+                    };
+                    #[cfg(test)]
+                    let _ = PROBE.try_with(|probe| {
+                        probe.spawned.lock().unwrap().push(entry.run_id.clone());
+                    });
                     in_flight.insert(entry.token.clone());
                     *route_in_flight.entry(route).or_default() += 1;
                     dispatched += 1;
@@ -1722,12 +1880,29 @@ pub async fn run_partition_dispatch_outbox_drainer<M: DispatchOutboxStore + ?Siz
                         "scanned",
                         scan_len as u64,
                     );
+                    // `decoded` keeps its meaning, rows considered for dispatch;
+                    // `full_decode` is the decode work, `header_cached` the rows
+                    // considered without it.
                     crate::metrics::record_dispatch_outbox_scan_rows(
                         partition_id,
                         &node_id,
                         "decoded",
-                        decoded_len as u64,
+                        rows_len as u64,
                     );
+                    for (result, count) in [
+                        ("full_decode", tally.full),
+                        ("header_cached", header_cached),
+                        ("header_cache_full", header_cache_full),
+                    ] {
+                        if count > 0 {
+                            crate::metrics::record_dispatch_outbox_scan_rows(
+                                partition_id,
+                                &node_id,
+                                result,
+                                count,
+                            );
+                        }
+                    }
                     crate::metrics::record_dispatch_outbox_scan_rows(
                         partition_id,
                         &node_id,
@@ -1774,12 +1949,12 @@ pub async fn run_partition_dispatch_outbox_drainer<M: DispatchOutboxStore + ?Siz
                             malformed_key,
                         );
                     }
-                    if malformed_value > 0 {
+                    if tally.malformed > 0 {
                         crate::metrics::record_dispatch_outbox_scan_rows(
                             partition_id,
                             &node_id,
                             "malformed_value",
-                            malformed_value,
+                            tally.malformed,
                         );
                     }
                 }
@@ -1814,6 +1989,16 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Segment for RejectAssignedSegment {
+        async fn append_batch_with_durability(
+            &self,
+            records: &[engine_core::types::Record],
+            _durability: Option<engine_core::journal_durability::JournalDurability>,
+        ) -> engine_core::error::EngineResult<engine_core::traits::AppendOutcome> {
+            // Only the replicated journal acts on the level; this one
+            // writes as it always does.
+            self.append_batch_with_outcome(records).await
+        }
+
         async fn append_batch(&self, records: &[Record]) -> EngineResult<Vec<Offset>> {
             if records
                 .iter()
@@ -1955,18 +2140,71 @@ mod tests {
         }
     }
 
-    fn decoded_entry_for_route(
+    fn routed_record(run_id: &str, queued_offset: u64, deployment_id: &str) -> Record {
+        let mut record = make_queued_record_with_timestamp(run_id, queued_offset, 1_000_000);
+        record
+            .metadata
+            .insert("deployment_id".to_string(), deployment_id.to_string());
+        record
+    }
+
+    /// One outbox row for `deployment_id`'s route. A `next_attempt_at_ms`
+    /// above zero makes it a row a persisted retry rewrote.
+    pub(super) fn encoded_row_for_route(
+        run_id: &str,
+        queued_offset: u64,
+        deployment_id: &str,
+        next_attempt_at_ms: i64,
+    ) -> DispatchOutboxEntry {
+        let record = routed_record(run_id, queued_offset, deployment_id);
+        let request = crate::orchestrator::build_dispatch_request(&record);
+        let payload = encode_dispatch_outbox_payload_with_schedule(
+            &request,
+            &record,
+            record.timestamp_ns,
+            1,
+            u32::from(next_attempt_at_ms > 0),
+            next_attempt_at_ms,
+        )
+        .unwrap();
+        dispatch_outbox_entry(run_id, queued_offset, payload)
+    }
+
+    pub(super) fn decoded_entry_for_route(
         run_id: &str,
         queued_offset: u64,
         deployment_id: &str,
     ) -> DecodedDispatchOutboxEntry {
-        let mut record = make_queued_record(run_id, queued_offset);
-        record
-            .metadata
-            .insert("deployment_id".to_string(), deployment_id.to_string());
-        let request = crate::orchestrator::build_dispatch_request(&record);
-        let payload = encode_dispatch_outbox_payload(&request, &record).unwrap();
-        decode_entry(dispatch_outbox_entry(run_id, queued_offset, payload)).unwrap()
+        decode_entry(encoded_row_for_route(
+            run_id,
+            queued_offset,
+            deployment_id,
+            0,
+        ))
+        .unwrap()
+    }
+
+    /// Puts a dispatchable row and its queued run in `store`.
+    fn seed_row(
+        store: &MemoryWorkStore,
+        queued_offset: u64,
+        deployment_id: &str,
+        next_attempt_at_ms: i64,
+    ) {
+        let run_id = format!("run-{queued_offset:05}");
+        let row = encoded_row_for_route(&run_id, queued_offset, deployment_id, next_attempt_at_ms);
+        let record = routed_record(&run_id, queued_offset, deployment_id);
+        let run = Run {
+            project_id: "t1".to_string(),
+            run_id: run_id.clone(),
+            component_name: "ks_noop".to_string(),
+            component_type: "function".to_string(),
+            status: "queued".to_string(),
+            metadata: record.metadata,
+            ..Default::default()
+        };
+        store.put_dispatch_intent(0, "t1", queued_offset, &run_id, row.payload);
+        store.put_run("t1", &run_id, run.encode_to_vec());
     }
 
     #[test]
@@ -1979,12 +2217,260 @@ mod tests {
             decoded_entry_for_route("b-2", 5, "deployment-b"),
         ];
 
-        let ordered = fair_route_order(entries)
+        let ordered = fair_route_order(entries, DecodedDispatchOutboxEntry::route_key)
             .into_iter()
             .map(|entry| entry.run_id)
             .collect::<Vec<_>>();
 
         assert_eq!(ordered, ["a-1", "b-1", "a-2", "b-2", "a-3"]);
+    }
+
+    /// The order `a_backlog_drains_in_order_with_each_row_decoded_at_most_twice`
+    /// dispatches in, recorded where the drainer spawns each dispatch, as
+    /// measured on the drainer before it kept row headers (which made 10,172
+    /// decodes over the same 32 ticks).
+    const MAIN_DISPATCH_ORDER_DIGEST: u64 = 0x8293_273e_e233_3275;
+
+    /// A drainer running on paused time, with what it decoded and dispatched.
+    struct TestDrainer {
+        probe: Arc<DrainProbe>,
+        leader_tx: watch::Sender<bool>,
+        cancel: CancellationToken,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl TestDrainer {
+        fn start(store: Arc<MemoryWorkStore>, dispatch_tx: mpsc::Sender<DispatchEnvelope>) -> Self {
+            let probe = Arc::new(DrainProbe::default());
+            let (leader_tx, leader_rx) = watch::channel(true);
+            let cancel = CancellationToken::new();
+            let task = tokio::spawn(PROBE.scope(
+                probe.clone(),
+                run_partition_dispatch_outbox_drainer(
+                    0,
+                    "node-test".to_string(),
+                    store,
+                    dispatch_tx,
+                    Arc::new(MemorySegment::new(0)),
+                    None,
+                    leader_rx,
+                    true_rx(),
+                    Arc::new(Notify::new()),
+                    cancel.clone(),
+                ),
+            ));
+            Self {
+                probe,
+                leader_tx,
+                cancel,
+                task,
+            }
+        }
+
+        async fn ticks(&self, ticks: u32) {
+            tokio::time::sleep(DEFAULT_DISPATCH_OUTBOX_DRAIN_INTERVAL * ticks).await;
+        }
+
+        fn decodes(&self) -> u64 {
+            self.probe
+                .decodes
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        /// Run IDs in the order the drainer dispatched them.
+        fn dispatched(&self) -> Vec<String> {
+            self.probe.spawned.lock().unwrap().clone()
+        }
+
+        async fn stop(self) {
+            self.cancel.cancel();
+            self.task.await.unwrap();
+        }
+    }
+
+    /// Workers that never take a dispatch: each dispatch task blocks on send
+    /// and keeps its route's slot. Hold the receiver for the test.
+    fn stalled_workers() -> (
+        mpsc::Sender<DispatchEnvelope>,
+        mpsc::Receiver<DispatchEnvelope>,
+    ) {
+        mpsc::channel(1)
+    }
+
+    /// Workers that take every dispatch at once.
+    fn accepting_workers() -> mpsc::Sender<DispatchEnvelope> {
+        let (dispatch_tx, mut dispatch_rx) = mpsc::channel::<DispatchEnvelope>(1);
+        tokio::spawn(async move {
+            while let Some(envelope) = dispatch_rx.recv().await {
+                let _ = envelope.ack.send(Ok(None));
+            }
+        });
+        dispatch_tx
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backlog_on_one_route_is_not_redecoded_every_tick() {
+        // A takeover backlog on one route: far more rows than the route may
+        // have in flight, so every tick finds the route already full.
+        const ROWS: u64 = 2_000;
+        let store = Arc::new(MemoryWorkStore::new());
+        for offset in 0..ROWS {
+            seed_row(&store, offset, "deployment-a", 0);
+        }
+        let (dispatch_tx, _held) = stalled_workers();
+        let drainer = TestDrainer::start(store, dispatch_tx);
+        drainer.ticks(50).await;
+        let decodes = drainer.decodes();
+        let dispatched = drainer.dispatched().len() as u64;
+        drainer.stop().await;
+
+        // Each row is decoded once when first seen, which its route needs,
+        // and rows of a full route are not decoded again on later ticks.
+        let max_in_flight = dispatch_outbox_max_in_flight() as u64;
+        assert!(
+            (ROWS..=ROWS + max_in_flight).contains(&decodes),
+            "50 ticks decoded {decodes} rows for a {ROWS}-row backlog"
+        );
+        assert_eq!(
+            dispatched,
+            dispatch_outbox_max_in_flight_per_route(max_in_flight as usize) as u64,
+            "the route is filled to its limit and no further"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backlog_drains_in_order_with_each_row_decoded_at_most_twice() {
+        // Two routes, one with most of the backlog, and workers that take
+        // every dispatch at once.
+        const ROWS: u64 = 1_200;
+        let store = Arc::new(MemoryWorkStore::new());
+        for offset in 0..ROWS {
+            let deployment = if offset % 6 == 5 {
+                "deployment-b"
+            } else {
+                "deployment-a"
+            };
+            seed_row(&store, offset, deployment, 0);
+        }
+        let drainer = TestDrainer::start(store.clone(), accepting_workers());
+        let mut ticks = 0;
+        while !store.dispatch_intents(0).is_empty() {
+            assert!(ticks < 400, "the backlog did not drain");
+            drainer.ticks(1).await;
+            ticks += 1;
+        }
+        let decodes = drainer.decodes();
+        let order = drainer.dispatched();
+        drainer.stop().await;
+
+        let mut sorted = order.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ROWS as usize, "each row dispatched once");
+        assert_eq!(order.len(), ROWS as usize, "each row dispatched once");
+        assert!(
+            decodes <= 2 * ROWS,
+            "decoded {decodes} rows to drain {ROWS}"
+        );
+        // The order the drainer decides on: each tick takes a page, rotates
+        // its routes and fills each route to its limit. To update this after
+        // a deliberate change, print `digest` and check `order` by hand.
+        let digest = order.iter().fold(0_u64, |digest, run_id| {
+            run_id
+                .bytes()
+                .fold(digest.rotate_left(5), |digest, byte| {
+                    digest ^ u64::from(byte)
+                })
+                .wrapping_mul(0x100_0000_01b3)
+        });
+        // Measured on the drainer before it kept row headers: the same
+        // order, drained in the same 32 ticks.
+        assert_eq!(digest, MAIN_DISPATCH_ORDER_DIGEST, "dispatch order changed");
+        assert!(ticks <= 32, "the backlog drained slower: {ticks} ticks");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_row_rewritten_by_a_persisted_retry_is_decoded_again_and_cools_its_route() {
+        // Route A has two pages of rows, route B a few. Every row's header
+        // is cached in the first two ticks.
+        let store = Arc::new(MemoryWorkStore::new());
+        for offset in 0..900 {
+            seed_row(&store, offset, "deployment-a", 0);
+        }
+        for offset in 900..960 {
+            seed_row(&store, offset, "deployment-b", 0);
+        }
+        let drainer = TestDrainer::start(store.clone(), accepting_workers());
+        drainer.ticks(2).await;
+
+        // A persisted retry rewrites one of A's waiting rows in place.
+        let retry_at_ms = now_unix_ns() / 1_000_000 + 600_000;
+        seed_row(&store, 899, "deployment-a", retry_at_ms);
+        let decodes_before = drainer.decodes();
+        let dispatched_before = drainer.dispatched().len();
+        drainer.ticks(40).await;
+        let decodes_after = drainer.decodes();
+        let dispatched = drainer.dispatched();
+        drainer.stop().await;
+
+        assert!(
+            !dispatched.iter().any(|run| run == "run-00899"),
+            "the retried row ran before its retry time"
+        );
+        let a_after = dispatched[dispatched_before..]
+            .iter()
+            .filter(|run| run.as_str() < "run-00900")
+            .count();
+        let route_limit = dispatch_outbox_max_in_flight_per_route(dispatch_outbox_max_in_flight());
+        assert!(
+            a_after <= route_limit,
+            "route A kept dispatching ({a_after} rows) after its persisted retry"
+        );
+        assert_eq!(
+            dispatched
+                .iter()
+                .filter(|run| run.as_str() >= "run-00900")
+                .count(),
+            60,
+            "route B drained"
+        );
+        assert!(
+            decodes_after > decodes_before + a_after as u64,
+            "the rewritten row was not decoded again"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn losing_the_partition_forgets_the_cached_headers() {
+        const ROWS: u64 = 600;
+        let store = Arc::new(MemoryWorkStore::new());
+        for offset in 0..ROWS {
+            seed_row(&store, offset, "deployment-a", 0);
+        }
+        let (dispatch_tx, _held) = stalled_workers();
+        let drainer = TestDrainer::start(store, dispatch_tx);
+        drainer.ticks(10).await;
+        let warm = drainer.decodes();
+        assert!(
+            warm <= ROWS,
+            "decoded {warm} rows before losing the partition"
+        );
+
+        drainer.leader_tx.send(false).unwrap();
+        drainer.ticks(2).await;
+        drainer.leader_tx.send(true).unwrap();
+        drainer.ticks(10).await;
+        let after = drainer.decodes();
+        drainer.stop().await;
+
+        // Back as leader, every row not in flight is decoded afresh.
+        let in_flight =
+            dispatch_outbox_max_in_flight_per_route(dispatch_outbox_max_in_flight()) as u64;
+        assert!(
+            after >= warm + ROWS - in_flight,
+            "only {} rows decoded after regaining the partition",
+            after - warm
+        );
     }
 
     #[tokio::test]
@@ -2835,6 +3321,77 @@ mod tests {
         assert_eq!(
             cancelled.metadata.get("cancel_reason").map(String::as_str),
             Some(crate::retired_deployments::DEPLOYMENT_RETIRED_REASON)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_cancel_of_a_retired_run_backs_off_and_keeps_the_row() {
+        let segment = Arc::new(MemorySegment::new(0));
+        let store = Arc::new(MemoryWorkStore::new());
+        let queued_ns = now_unix_ns() - 3_600 * 1_000_000_000;
+        let mut record = make_queued_record_with_timestamp("run-cancel-fails", 5, queued_ns);
+        record
+            .metadata
+            .insert("deployment_id".to_string(), "deploy-gone-2".to_string());
+        let request = crate::orchestrator::build_dispatch_request(&record);
+        let payload = encode_dispatch_outbox_payload(&request, &record).unwrap();
+        let run = Run {
+            project_id: "t1".to_string(),
+            run_id: "run-cancel-fails".to_string(),
+            status: "queued".to_string(),
+            metadata: record.metadata.clone(),
+            ..Default::default()
+        };
+        store.put_dispatch_intent(0, "t1", 5, "run-cancel-fails", payload);
+        store.put_run("t1", "run-cancel-fails", run.encode_to_vec());
+
+        let canceller = crate::retired_deployments::test_support::installed_recording_canceller();
+        canceller
+            .fail_runs
+            .lock()
+            .unwrap()
+            .push("run-cancel-fails".to_string());
+        crate::retired_deployments::test_support::mark_retired("t1", "deploy-gone-2", "terminated");
+
+        let (dispatch_tx, mut dispatch_rx) = mpsc::channel::<DispatchEnvelope>(8);
+        let cancel = CancellationToken::new();
+        let drainer = tokio::spawn(run_partition_dispatch_outbox_drainer(
+            0,
+            "node-test".to_string(),
+            store.clone(),
+            dispatch_tx,
+            segment.clone(),
+            None,
+            true_rx(),
+            true_rx(),
+            Arc::new(Notify::new()),
+            cancel.clone(),
+        ));
+        // On the 250 ms dispatch retry timer this window held about six
+        // attempts. Backing off from one second allows two at most.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        cancel.cancel();
+        drainer.await.unwrap();
+
+        let attempts = canceller
+            .failed_attempts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|run_id| *run_id == "run-cancel-fails")
+            .count();
+        assert!(
+            (1..=2).contains(&attempts),
+            "a failing cancel must back off, got {attempts} attempts"
+        );
+        assert_eq!(
+            store.dispatch_intents(0).len(),
+            1,
+            "the row stays until a cancel succeeds"
+        );
+        assert!(
+            dispatch_rx.try_recv().is_err(),
+            "a retired run must not be dispatched"
         );
     }
 

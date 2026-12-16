@@ -81,6 +81,49 @@ impl DemandDeploymentScope {
     }
 }
 
+/// Kill switch for ending a pulled run's parked poll early to carry its
+/// revoked lease. Off, the runtime stops offering the capability and
+/// publishing revocations, and edges stop asking for them; workers learn of a
+/// revoked lease at renewal, as before.
+pub const LEASE_REVOCATIONS_ENABLED_ENV: &str = "AGNT5_PULL_LEASE_REVOCATIONS_ENABLED";
+
+/// Parse the kill switch. Unset means on; an unrecognized value is an error,
+/// so a typo fails startup instead of silently picking a side.
+pub fn parse_lease_revocations_enabled(configured: Option<&str>) -> EngineResult<bool> {
+    match configured.map(str::trim) {
+        None => Ok(true),
+        Some("true" | "1") => Ok(true),
+        Some("false" | "0") => Ok(false),
+        Some(other) => Err(EngineError::InvalidArgument(format!(
+            "{LEASE_REVOCATIONS_ENABLED_ENV} must be true or false, not {other:?}"
+        ))),
+    }
+}
+
+/// The kill switch, read once per process. Startup validates it with
+/// [`parse_lease_revocations_enabled`] first, so the fallback here is never
+/// reached in a running server.
+pub fn lease_revocations_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_lease_revocations_enabled(
+            std::env::var(LEASE_REVOCATIONS_ENABLED_ENV).ok().as_deref(),
+        )
+        .unwrap_or(true)
+    })
+}
+
+/// A lease the runtime revoked while a worker still holds it, such as a
+/// cancelled run's. A pulled run has no stream to its worker, so the dispatcher
+/// holding that worker's parked poll carries it back in the poll's response.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct LeaseRevocation {
+    pub project_id: String,
+    pub worker_id: String,
+    pub run_id: String,
+    pub lease_id: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifiedPoll {
     worker_id: String,
@@ -89,6 +132,7 @@ pub struct VerifiedPoll {
     deployment_id: String,
     demand_keys: BTreeSet<DemandKey>,
     claim_timeout: Duration,
+    accepts_lease_revocations: bool,
 }
 
 impl VerifiedPoll {
@@ -134,7 +178,19 @@ impl VerifiedPoll {
             deployment_id,
             demand_keys,
             claim_timeout,
+            accepts_lease_revocations: false,
         })
+    }
+
+    /// Mark a poll whose signed session negotiated lease revocations: the
+    /// dispatcher may end it early to carry them.
+    pub fn with_lease_revocations(mut self, accepts: bool) -> Self {
+        self.accepts_lease_revocations = accepts;
+        self
+    }
+
+    pub fn accepts_lease_revocations(&self) -> bool {
+        self.accepts_lease_revocations
     }
 
     pub fn worker_id(&self) -> &str {
@@ -249,10 +305,55 @@ pub trait PullDispatch: Send + Sync {
     async fn wait_for_drain(&self, _timeout: Duration) -> bool {
         true
     }
+
+    /// Hold revoked leases for their workers and end those workers' parked
+    /// polls early, so each worker learns at its next poll response. The
+    /// default ignores them: the worker then learns at lease renewal.
+    fn revoke_leases(&self, _revocations: Vec<LeaseRevocation>) {}
+
+    /// Take the revocations held for a worker, to send in its poll response.
+    fn take_revoked(&self, _project_id: &str, _worker_id: &str) -> Vec<LeaseRevocation> {
+        Vec::new()
+    }
+
+    /// The revocations to send in this poll's response: none for a rejected
+    /// poll, whose response carries no body to lose them in, nor for a
+    /// session that didn't negotiate them.
+    fn revoked_for_response(
+        &self,
+        poll: &VerifiedPoll,
+        outcome: &PollOutcome,
+    ) -> Vec<LeaseRevocation> {
+        if !poll.accepts_lease_revocations() || matches!(outcome, PollOutcome::Rejected(_)) {
+            return Vec::new();
+        }
+        self.take_revoked(poll.project_id(), poll.worker_id())
+    }
+}
+
+impl From<LeaseRevocation> for engine_proto::RevokedRun {
+    fn from(revocation: LeaseRevocation) -> Self {
+        Self {
+            run_id: revocation.run_id,
+            lease_id: revocation.lease_id,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_lease_revocation_switch_is_on_unless_turned_off() {
+        assert!(parse_lease_revocations_enabled(None).unwrap());
+        assert!(parse_lease_revocations_enabled(Some("true")).unwrap());
+        assert!(parse_lease_revocations_enabled(Some("1")).unwrap());
+        assert!(!parse_lease_revocations_enabled(Some("false")).unwrap());
+        assert!(!parse_lease_revocations_enabled(Some("0")).unwrap());
+        assert!(parse_lease_revocations_enabled(Some("disabled")).is_err());
+        assert!(parse_lease_revocations_enabled(Some("")).is_err());
+    }
+
     use super::*;
     use engine_proto::ComponentType;
 

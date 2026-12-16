@@ -62,6 +62,34 @@ pub enum JournalIndexImportOutcome {
     Rejected { reason: String },
 }
 
+/// Whether a journal write waits for its bytes to reach the disk.
+///
+/// Both modes survive a crash of the process that wrote them, because the
+/// bytes reach the operating system before the call returns. Only a synced
+/// write is sure to survive the machine losing power before its next sync.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SyncMode {
+    /// On disk when the call returns, along with every earlier write to the
+    /// same journal.
+    #[default]
+    Synced,
+    /// Handed to the operating system when the call returns. The storage
+    /// adapter syncs it to disk in the background, or with the next synced
+    /// write, whichever comes first. An adapter that cannot skip the sync
+    /// treats it as `Synced`.
+    Unsynced,
+}
+
+impl SyncMode {
+    /// Label for metrics: `synced` or `unsynced`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SyncMode::Synced => "synced",
+            SyncMode::Unsynced => "unsynced",
+        }
+    }
+}
+
 /// Result of a batch append.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppendOutcome {
@@ -233,6 +261,33 @@ pub trait Segment: Send + Sync + 'static {
             .map(AppendOutcome::all_appended)
     }
 
+    /// [`Segment::append_batch_with_outcome`] with an explicit disk sync
+    /// choice for the write.
+    ///
+    /// The default ignores `sync` and writes the way the adapter always does,
+    /// which is at least as durable as asked. Wrappers must forward this and
+    /// the other `_with_sync` methods, or every write through them syncs.
+    async fn append_batch_with_sync(
+        &self,
+        records: &[Record],
+        _sync: SyncMode,
+    ) -> EngineResult<AppendOutcome> {
+        self.append_batch_with_outcome(records).await
+    }
+
+    /// [`Segment::append_batch_with_outcome`] for a caller that asked for a
+    /// durability level. `None` takes the runtime default.
+    ///
+    /// Only the replicated journal acts on the level; every other adapter
+    /// already writes as durably as it can. There is no default: a wrapper
+    /// in front of a replicated journal that inherited one would drop a
+    /// `strict` request without a sign, so each adapter says what it does.
+    async fn append_batch_with_durability(
+        &self,
+        records: &[Record],
+        durability: Option<crate::journal_durability::JournalDurability>,
+    ) -> EngineResult<AppendOutcome>;
+
     /// Persist a batch the partition leader already accepted.
     ///
     /// Identical to `append_batch` except that lease fences fold in
@@ -241,6 +296,17 @@ pub trait Segment: Send + Sync + 'static {
     /// built for that run. Adapters without a lease index delegate.
     async fn append_replicated_batch(&self, records: &[Record]) -> EngineResult<Vec<Offset>> {
         self.append_batch(records).await
+    }
+
+    /// [`Segment::append_replicated_batch`] with an explicit disk sync
+    /// choice. Same default and forwarding rule as
+    /// [`Segment::append_batch_with_sync`].
+    async fn append_replicated_batch_with_sync(
+        &self,
+        records: &[Record],
+        _sync: SyncMode,
+    ) -> EngineResult<Vec<Offset>> {
+        self.append_replicated_batch(records).await
     }
 
     /// Load one journal-authoritative activation head. Production hot
@@ -254,6 +320,80 @@ pub trait Segment: Send + Sync + 'static {
         Ok(replay_run_activation_states(self, project_id, run_id)
             .await?
             .remove(activation_id))
+    }
+
+    // The recovery fence, durable progress and close. Their defaults suit a
+    // journal that syncs every write. A wrapper around another segment must
+    // forward all five: a default that hides the inner journal's answer
+    // turns the fence or the projection's durability cap off silently.
+    // `unreleased_run_leases` errors by default so a missed forward fails
+    // loudly instead of revoking nothing.
+
+    /// When this journal was marked as possibly having lost confirmed
+    /// writes: it took unsynced writes after its last clean close and the
+    /// machine rebooted since. `None` when it is not marked. See
+    /// [`crate::recovery_fence`].
+    async fn recovery_fence_marked_at(&self) -> EngineResult<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Clear the recovery fence mark: the fence has settled.
+    async fn clear_recovery_fence(&self) -> EngineResult<()> {
+        Ok(())
+    }
+
+    /// Whether a recovery fence is still owed here: the journal is marked,
+    /// or this node leads `epoch`, won from a quorum with a marked journal
+    /// (`quorum_marked`), and has not settled the fence in it. A node with
+    /// one pending must not hand leadership to another without an election,
+    /// because only votes tell the next leader to fence. Derived from the
+    /// mark, so a wrapper that forwards the mark need not forward this.
+    async fn recovery_fence_pending(&self, _epoch: u64, quorum_marked: bool) -> EngineResult<bool> {
+        Ok(quorum_marked || self.recovery_fence_marked_at().await?.is_some())
+    }
+
+    /// Whether this node leads `epoch` with its recovery fence settled, or
+    /// with none to run, so a marked follower may clear its mark on this
+    /// leader's word. Only a journal with a sequencer can say so.
+    async fn recovery_fence_settled(&self, _epoch: u64) -> EngineResult<bool> {
+        Ok(false)
+    }
+
+    /// Up to `limit` unreleased leases in the lease index after the run
+    /// `after` names, in key order, skipping runs whose terminal gate is
+    /// closed: the journal refuses to revoke a lease on a terminal run.
+    async fn unreleased_run_leases(
+        &self,
+        _after: Option<(String, String)>,
+        _limit: usize,
+    ) -> EngineResult<Vec<crate::recovery_fence::UnreleasedLease>> {
+        Err(EngineError::Internal(
+            "this segment keeps no run lease index".to_string(),
+        ))
+    }
+
+    /// The exclusive journal offset known to be on disk, as it moves, or
+    /// `None` when every write is synced before it returns. Projections
+    /// apply nothing at or above it, so a node's read models never get ahead
+    /// of what its journal would keep through a power loss.
+    fn synced_tail(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
+
+    /// Sync everything written and record a clean close, so the next open
+    /// after a reboot knows nothing was lost. The runtime calls it once its
+    /// work has drained; a write after it is still safe, it is just synced
+    /// or tracked again.
+    async fn close(&self) -> EngineResult<()> {
+        Ok(())
+    }
+
+    /// Put every write so far on disk. A synced request that writes nothing,
+    /// because the journal already holds its records, still promises its
+    /// caller that they are on disk. A journal that syncs every write has
+    /// nothing to do.
+    async fn sync_journal(&self) -> EngineResult<()> {
+        Ok(())
     }
 
     /// Load the journal-authoritative lease fold for one run.
@@ -648,6 +788,18 @@ pub trait Segment: Send + Sync + 'static {
         ))
     }
 
+    /// [`Segment::record_commit_certificate`] with an explicit disk sync
+    /// choice. Same default and forwarding rule as
+    /// [`Segment::append_batch_with_sync`].
+    async fn record_commit_certificate_with_sync(
+        &self,
+        through: Offset,
+        digest_v1: &str,
+        _sync: SyncMode,
+    ) -> EngineResult<()> {
+        self.record_commit_certificate(through, digest_v1).await
+    }
+
     /// Record that the committed prefix through `through` has been hashed and
     /// matched against `digest_v1`, so a later start resumes from there rather
     /// than from offset zero.
@@ -1017,6 +1169,23 @@ pub trait MaterializedStore: Send + Sync + 'static {
     /// Store a record in the events index.
     async fn put_event(&self, record: &Record) -> EngineResult<()>;
 
+    // --- Segment catalog state ---
+
+    /// One row of a partition's recorded segment catalog, by the segment's
+    /// start offset. The value is opaque here; the storage crate owns it.
+    async fn get_segment_catalog_row(
+        &self,
+        partition_id: u32,
+        start_offset: u64,
+    ) -> EngineResult<Option<Vec<u8>>>;
+
+    /// Every row of a partition's recorded segment catalog, as
+    /// `(start_offset, value)` in offset order.
+    async fn scan_segment_catalog_rows(
+        &self,
+        partition_id: u32,
+    ) -> EngineResult<Vec<(u64, Vec<u8>)>>;
+
     // --- Run sealed-segment index ---
 
     /// List the S3 sealed-segment chunks that hold this run's records.
@@ -1143,9 +1312,36 @@ pub trait MaterializedStore: Send + Sync + 'static {
         ))
     }
 
+    /// Whether a message event from `run` earlier than `offset` is still being
+    /// matched (OUT-135). One seek, however much other work is pending.
+    async fn message_match_pending_before(
+        &self,
+        _project_id: &str,
+        _run_id: &str,
+        _offset: u64,
+    ) -> EngineResult<bool> {
+        Err(EngineError::InvalidArgument(
+            "storage profile does not support runtime work".into(),
+        ))
+    }
+
     /// Retained native delivery snapshots for one source run, including terminal
     /// admission dispositions. This is a projection, not business completion.
     async fn scan_runtime_deliveries(
+        &self,
+        _project: &str,
+        _run: &str,
+        _start_after: Option<&[u8]>,
+        _limit: usize,
+    ) -> EngineResult<crate::runtime_work::WorkPage> {
+        Err(EngineError::InvalidArgument(
+            "storage profile does not support runtime delivery inspection".into(),
+        ))
+    }
+
+    /// The deliveries of one source run that haven't ended, from an index
+    /// that holds nothing else, paged like [`Self::scan_runtime_deliveries`].
+    async fn scan_pending_runtime_deliveries(
         &self,
         _project: &str,
         _run: &str,
@@ -1259,6 +1455,19 @@ pub trait MaterializedStore: Send + Sync + 'static {
         run_id: &str,
     ) -> EngineResult<Vec<Vec<u8>>>;
     async fn list_due_timers(&self, now_ns: i64, limit: usize) -> EngineResult<Vec<Vec<u8>>>;
+
+    /// One partition's due timers, oldest first, starting just past `after`
+    /// when given, or `None` when this store keeps no per-partition due index
+    /// (the caller then filters the global one).
+    async fn list_due_timers_for_partition(
+        &self,
+        _partition_id: u32,
+        _now_ns: i64,
+        _after: Option<&DueTimerCursor>,
+        _limit: usize,
+    ) -> EngineResult<Option<Vec<Vec<u8>>>> {
+        Ok(None)
+    }
 
     // --- Jobs ---
 
@@ -1508,6 +1717,360 @@ pub trait MaterializedStore: Send + Sync + 'static {
     async fn get_batch(&self, project_id: &str, batch_id: &str) -> EngineResult<Option<Vec<u8>>>;
     async fn put_batch(&self, project_id: &str, batch_id: &str, data: &[u8]) -> EngineResult<()>;
 
+    // --- Always-on agent instances ---
+
+    /// The instance's record. Stores without instances (the open-source
+    /// runtime) refuse, so an instance can never be projected there by
+    /// accident.
+    async fn get_instance(
+        &self,
+        _key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// How many runs wait on one partition's instances.
+    async fn count_instance_waiting_runs(&self, _partition_id: u32) -> EngineResult<u64> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// Scan one partition's instance obligations in key order, after
+    /// `start_after`. Each entry is an instance whose leader must decide what
+    /// it does next, with the obligation's data.
+    async fn list_instance_obligations(
+        &self,
+        _partition_id: u32,
+        _limit: usize,
+        _start_after: Option<&crate::instance::InstanceKey>,
+    ) -> EngineResult<Vec<(crate::instance::InstanceKey, Vec<u8>)>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// The pending request to resume the instance's active run.
+    async fn get_instance_resume_request(
+        &self,
+        _key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// The instance's principals, kept beside its record: a
+    /// [`crate::instance::StoredPrincipals`].
+    async fn get_instance_principals(
+        &self,
+        _key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// The pending request to resume one of the instance's waiting runs.
+    async fn get_instance_waiting_resume_request(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _run_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A waiting item's content, kept beside its instance until a run takes it.
+    async fn get_inbox_item_content(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _item_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// Every key in an instance's timer key index, with its entry, in key
+    /// order.
+    async fn list_instance_timer_keys(
+        &self,
+        _key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Vec<(String, Vec<u8>)>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// How many of an instance's timer keys are pending, counted up to
+    /// `limit` from its pending index, or `None` while that index isn't
+    /// complete: keys pending since before it existed aren't in it yet.
+    async fn count_instance_pending_timers(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _limit: usize,
+    ) -> EngineResult<Option<usize>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// How many of a run's timers whose id starts with `id_prefix` are still
+    /// scheduled, counted up to `limit`: how many ingress holds an inbox
+    /// keeps.
+    async fn count_scheduled_timers_by_run(
+        &self,
+        _project_id: &str,
+        _run_id: &str,
+        _id_prefix: &str,
+        _limit: usize,
+    ) -> EngineResult<usize> {
+        Err(EngineError::InvalidArgument(
+            "this store does not count timers by run".into(),
+        ))
+    }
+
+    /// The timer a key names within an instance.
+    async fn get_instance_timer_key(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _timer_key: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A message's entry in its instance's history, by its id.
+    async fn get_instance_message(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _message_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// An instance's messages, newest first, from just before `before_order`
+    /// (a journal position) when given: at most `limit` entries.
+    async fn scan_instance_messages(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _before_order: Option<u64>,
+        _limit: usize,
+    ) -> EngineResult<Vec<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A dead-lettered event's entry in its instance's queue, by its event id.
+    async fn get_instance_dead_letter(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _event_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// What the projection decided for a dead letter's retry or discard,
+    /// under the call's op id.
+    async fn get_instance_dead_letter_op(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _op_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// The partition's dead letters whose retention ended by `now_ms`, oldest
+    /// first, as (instance, event id): at most `limit`.
+    async fn scan_due_instance_dead_letters(
+        &self,
+        _partition_id: u32,
+        _now_ms: i64,
+        _limit: usize,
+    ) -> EngineResult<Vec<(crate::instance::InstanceKey, String)>> {
+        Ok(Vec::new())
+    }
+
+    /// The partition's kept dead-letter decisions whose window ended by
+    /// `now_ms`, oldest first, as (instance, op id): at most `limit`.
+    async fn scan_due_instance_dead_letter_ops(
+        &self,
+        _partition_id: u32,
+        _now_ms: i64,
+        _limit: usize,
+    ) -> EngineResult<Vec<(crate::instance::InstanceKey, String)>> {
+        Ok(Vec::new())
+    }
+
+    /// An instance's dead letters' entries, newest first, from just before
+    /// `before_order` (a place in the queue) when given: at most `limit`.
+    async fn scan_instance_dead_letters(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _before_order: Option<u64>,
+        _limit: usize,
+    ) -> EngineResult<Vec<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// The journal positions of an instance's newest messages, newest first.
+    async fn scan_instance_message_orders(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _limit: usize,
+    ) -> EngineResult<Vec<u64>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// An instance's messages that ended at or before `until_ms`, the
+    /// earliest ended first: (ended at, position, message id).
+    async fn scan_instance_messages_ended(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _until_ms: i64,
+        _limit: usize,
+    ) -> EngineResult<Vec<(i64, u64, String)>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// An instance's dropped messages whose ids still answer that they
+    /// expired, dropped at or before `until_ms`, the earliest dropped first:
+    /// (dropped at, position, message id).
+    async fn scan_instance_message_markers(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _until_ms: i64,
+        _limit: usize,
+    ) -> EngineResult<Vec<(i64, u64, String)>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A partition's message-retention sweeps due at or before `now_ms`, the
+    /// earliest first: (due at, inbox run id). A store without agent
+    /// instances has none.
+    async fn scan_due_instance_message_sweeps(
+        &self,
+        _partition_id: u32,
+        _now_ms: i64,
+        _limit: usize,
+    ) -> EngineResult<Vec<(i64, String)>> {
+        Ok(Vec::new())
+    }
+
+    /// Whether a message was in the instance's history and, at `now_ms`,
+    /// still answers that it expired: for [`EXPIRED_ANSWERED_MS`] after it
+    /// was dropped.
+    ///
+    /// [`EXPIRED_ANSWERED_MS`]: crate::instance_messages::EXPIRED_ANSWERED_MS
+    async fn instance_message_expired(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _message_id: &str,
+        _now_ms: i64,
+    ) -> EngineResult<bool> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A cancel's recorded result, under its cancel id.
+    async fn get_instance_timer_cancel(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _cancel_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// One piece of an instance's state.
+    async fn get_instance_state(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _slot: &crate::instance_state::InstanceStateSlot,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A range of an instance's state, at most `limit` entries, in the order
+    /// the scan names.
+    async fn scan_instance_state(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _scan: &crate::instance_state::InstanceStateScan,
+        _limit: usize,
+    ) -> EngineResult<crate::instance_state::InstanceStateRows> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A cron of an instance, by its key.
+    async fn get_instance_cron(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _cron_key: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// Every cron of an instance, in key order, cancelled ones included.
+    async fn list_instance_crons(
+        &self,
+        _key: &crate::instance::InstanceKey,
+    ) -> EngineResult<Vec<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A cron set's recorded result, under its set id.
+    async fn get_instance_cron_set(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _set_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
+    /// A cron cancel's recorded result, under its cancel id.
+    async fn get_instance_cron_cancel(
+        &self,
+        _key: &crate::instance::InstanceKey,
+        _cancel_id: &str,
+    ) -> EngineResult<Option<Vec<u8>>> {
+        Err(EngineError::InvalidArgument(
+            "this runtime does not support always-on agent instances".into(),
+        ))
+    }
+
     // --- Sessions ---
 
     async fn get_session(
@@ -1620,4 +2183,14 @@ pub trait ArchivedRunReader: Send + Sync + 'static {
             "archive reader does not support day-scoped run seeding".to_string(),
         ))
     }
+}
+
+/// A position in a partition's due-timer index: the entry of the timer due
+/// at `fire_at_ns` with this project and id. A scan given one starts just
+/// past it, so a poller can read on past timers it can't fire yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueTimerCursor {
+    pub fire_at_ns: i64,
+    pub project_id: String,
+    pub timer_id: String,
 }

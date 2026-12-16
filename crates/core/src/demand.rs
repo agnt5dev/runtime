@@ -5,18 +5,23 @@
 //! they are rechecked when a concrete offer is granted.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use engine_proto::{ComponentInfo, ComponentRouteSpec, ComponentType, Run, WorkerCapability};
 use thiserror::Error;
 
 use crate::worker_routing::route_components_from_capabilities;
 
+/// The text fields are shared rather than owned: supply state, published
+/// views, interest sets and every coordinator stream copy keys on each change,
+/// and copying a shared string is a reference-count bump instead of an
+/// allocation. Ordering, equality and hashing compare contents as before.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DemandKey {
-    project_id: String,
-    deployment_id: String,
+    project_id: Arc<str>,
+    deployment_id: Arc<str>,
     component_type: i32,
-    component_name: String,
+    component_name: Arc<str>,
 }
 
 impl DemandKey {
@@ -45,10 +50,10 @@ impl DemandKey {
             return Err(DemandKeyError::UnspecifiedComponentType);
         }
         Ok(Self {
-            project_id,
-            deployment_id,
+            project_id: project_id.into(),
+            deployment_id: deployment_id.into(),
             component_type: component_type as i32,
-            component_name,
+            component_name: component_name.into(),
         })
     }
 

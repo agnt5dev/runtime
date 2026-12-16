@@ -32,6 +32,11 @@ pub struct WorkerSessionClaims {
     /// replicated per-session policy cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_scaling: Option<WorkerSessionSlotScalingClaims>,
+    /// Whether the session negotiated lease revocations on poll responses.
+    /// Signed for the same reason as `slot_scaling`: any edge may serve the
+    /// poll. Older tokens leave it out, which reads as false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lease_revocations: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -179,6 +184,7 @@ mod tests {
             issued_at_ms: 1_000,
             expires_at_ms: 2_000,
             slot_scaling: None,
+            lease_revocations: false,
         }
     }
 

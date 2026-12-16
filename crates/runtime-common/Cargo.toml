@@ -42,3 +42,9 @@ tokio-util = { workspace = true }
 reqwest = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
+
+[dev-dependencies]
+# `test` adds an in-memory transport so tests can assert what reaches Sentry.
+# It pulls no new crates, and as a dev-dependency feature it stays out of
+# release builds.
+sentry = { workspace = true, features = ["test"] }

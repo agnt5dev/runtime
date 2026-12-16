@@ -80,6 +80,7 @@ impl<S: Segment> EngineBackend for InProcessEngine<S> {
             .svc
             .append(runtime_authored_request(AppendRequest {
                 record: Some(record.to_proto()),
+                durability: 0,
             }))
             .await
             .map_err(grpc_err)?;
@@ -100,6 +101,7 @@ impl<S: Segment> EngineBackend for InProcessEngine<S> {
             .svc
             .append_batch(runtime_authored_request(AppendBatchRequest {
                 records: records.iter().map(|r| r.to_proto()).collect(),
+                durability: 0,
             }))
             .await
             .map_err(grpc_err)?;
@@ -206,6 +208,7 @@ impl<S: Segment> EngineBackend for InProcessEngine<S> {
             .get_run(Request::new(GetRunRequest {
                 project_id: project_id.to_string(),
                 run_id: run_id.to_string(),
+                ..Default::default()
             }))
             .await
             .map_err(grpc_err)?;
@@ -216,6 +219,26 @@ impl<S: Segment> EngineBackend for InProcessEngine<S> {
         } else {
             Ok(None)
         }
+    }
+
+    async fn get_run_with_unapplied(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        event_types: Vec<String>,
+    ) -> DataplaneResult<runtime_common::backend::ProjectedRun> {
+        let resp = self
+            .svc
+            .get_run(Request::new(GetRunRequest {
+                project_id: project_id.to_string(),
+                run_id: run_id.to_string(),
+                unapplied_event_types: event_types,
+            }))
+            .await
+            .map_err(grpc_err)?;
+        Ok(runtime_common::backend::ProjectedRun::from_response(
+            resp.into_inner(),
+        ))
     }
 
     async fn tail(
@@ -268,6 +291,42 @@ impl<S: Segment> EngineBackend for InProcessEngine<S> {
         } else {
             Ok(None)
         }
+    }
+
+    async fn change_instance_state(
+        &self,
+        req: engine_proto::ChangeInstanceStateRequest,
+    ) -> DataplaneResult<engine_proto::ChangeInstanceStateResponse> {
+        Ok(self
+            .svc
+            .change_instance_state(runtime_authored_request(req))
+            .await
+            .map_err(grpc_err)?
+            .into_inner())
+    }
+
+    async fn read_instance_state(
+        &self,
+        req: engine_proto::ReadInstanceStateRequest,
+    ) -> DataplaneResult<engine_proto::ReadInstanceStateResponse> {
+        Ok(self
+            .svc
+            .read_instance_state(runtime_authored_request(req))
+            .await
+            .map_err(grpc_err)?
+            .into_inner())
+    }
+
+    async fn instance_state_history(
+        &self,
+        req: engine_proto::InstanceStateHistoryRequest,
+    ) -> DataplaneResult<engine_proto::InstanceStateHistoryResponse> {
+        Ok(self
+            .svc
+            .instance_state_history(runtime_authored_request(req))
+            .await
+            .map_err(grpc_err)?
+            .into_inner())
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -26,6 +26,24 @@ pub fn projection_applied_key(partition_id: u32) -> String {
     format!("projection-applied-partition-{partition_id}")
 }
 
+/// Stable logical key for how far one partition's sealed segments are
+/// indexed in `CF_RUN_SEGMENTS`.
+///
+/// The persisted value is the exclusive local offset: every record of the
+/// partition below it sits in a sealed segment that run reads can fetch.
+pub fn run_index_key(partition_id: u32) -> String {
+    format!("run-index-partition-{partition_id}")
+}
+
+/// Checkpoint key for the exclusive end of a partition's recorded segment
+/// catalog state (`CF_SEGMENT_CATALOG`).
+///
+/// It is kept apart from [`run_index_key`] because archive-seeded projections
+/// move the run index forward without writing catalog rows.
+pub fn segment_catalog_key(partition_id: u32) -> String {
+    format!("segment-catalog-partition-{partition_id}")
+}
+
 /// Which persisted domains are required by the active storage profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageRequirements {

@@ -4,7 +4,11 @@
 //! MaterializedStore. It handles checkpoint management for crash recovery
 //! and processes events idempotently (replay-safe).
 
+pub mod archive_index_hook;
 pub mod dispatch_outbox_drain;
+pub mod instance_deployments;
+pub mod instance_message_sweep;
+pub mod instance_supervisor;
 pub mod lag_clock;
 #[cfg(test)]
 mod memory_work_store;
@@ -12,14 +16,18 @@ pub mod metrics;
 pub mod orchestrator;
 pub mod periodic;
 mod processor_lag;
+pub mod project_features;
 pub mod projections;
 pub mod replay_admission;
+pub mod resume_latency;
 pub mod retired_deployments;
 pub mod run_state_machine;
 pub mod supervision;
 pub mod terminal_supervisor;
 pub mod timer_poller;
 pub mod usage;
+
+pub(crate) use timer_poller::now_unix_ns;
 
 #[cfg(test)]
 pub use supervision::PartitionProcessorSupervisors;
@@ -60,6 +68,9 @@ use crate::projections::{
     timers, StoreOp,
 };
 use crate::supervision::PartitionProcessorReporter;
+pub use archive_index_hook::{
+    ArchiveIndexCatchUp, ArchiveIndexHook, CatchUpJournal, CatchUpOutcome,
+};
 
 use crate::usage::{LLMEventSummary, ModelPricing, UsageReporter};
 
@@ -94,11 +105,20 @@ impl Default for ProcessorConfig {
 #[derive(Debug, Clone)]
 pub struct RunTerminalEvent {
     pub run_id: String,
+    pub project_id: String,
     pub event_type: String,
     /// Lease generation that produced the terminal projection. Empty only for
     /// legacy/unleased records; consumers must not use an empty generation to
     /// clear a non-empty active dispatch fence.
     pub lease_id: String,
+    /// Worker that held `lease_id` when the terminal record landed. A pulled
+    /// run has no coordinator dispatch entry naming its worker, so this is how
+    /// a cancellation finds the worker it has to stop. Empty when unknown.
+    pub lease_worker_id: String,
+    /// Whether this node leads the run's partition and has caught up with
+    /// its journal. Every replica replays the record; only the leader's copy
+    /// may announce it beyond this node, so it is announced once.
+    pub active_leader: bool,
 }
 
 /// Advisory wakeup emitted after a pull-claimable queue transition has been
@@ -363,20 +383,40 @@ fn notify_terminal_event(
 #[derive(Debug, Default)]
 pub struct ProcessedRecord {
     terminal_lease_id: Option<String>,
+    terminal_lease_worker_id: Option<String>,
     terminal_event_accepted: bool,
     cache_journal_record: bool,
     dispatch_outbox_inserted: bool,
+    /// Whether this record left an always-on agent instance needing a
+    /// decision, which wakes the partition's instance supervisor.
+    instance_obligation_put: bool,
     dirty_demand_keys: Vec<DemandKey>,
     removed_pending_run: Option<(DemandKey, RemovedPendingRun)>,
     /// Model usage for control-plane analytics, attributed through the
     /// projected run when the record itself carries no deployment context.
     llm_event: Option<LLMEventSummary>,
+    /// What this record means for a suspended run's wait to get back onto a
+    /// worker, for the resume latency histogram.
+    resume_step: Option<resume_latency::ResumeStep>,
+    /// When this record's projection commit returned, by this node's clock,
+    /// before any side effect the leader appends for it.
+    projection_committed_at_ns: i64,
 }
 
 impl ProcessedRecord {
     /// Whether this record wrote a push-dispatch outbox entry.
     pub fn dispatch_outbox_inserted(&self) -> bool {
         self.dispatch_outbox_inserted
+    }
+
+    /// Whether this record left an instance needing its leader's decision.
+    pub fn instance_obligation_put(&self) -> bool {
+        self.instance_obligation_put
+    }
+
+    /// What this record means for a suspended run's wait, if anything.
+    pub fn resume_step(&self) -> Option<resume_latency::ResumeStep> {
+        self.resume_step
     }
 }
 
@@ -423,6 +463,19 @@ fn released_lease_id(record: &Record, existing_run: Option<&[u8]>) -> Option<Str
             let run = <engine_proto::Run as prost::Message>::decode(existing_run?).ok()?;
             (!run.lease_id.is_empty()).then_some(run.lease_id)
         })
+}
+
+/// The worker holding the lease a lease-ending record released, read from the
+/// pre-projection Run. Only a worker recorded for that same lease counts, so a
+/// terminal record from an older lease never names a newer lease's worker.
+fn released_lease_worker_id(
+    released_lease_id: Option<&str>,
+    existing_run: Option<&[u8]>,
+) -> Option<String> {
+    let released_lease_id = released_lease_id.filter(|lease_id| !lease_id.is_empty())?;
+    let run = <engine_proto::Run as prost::Message>::decode(existing_run?).ok()?;
+    (run.lease_id == released_lease_id && !run.lease_worker_id.is_empty())
+        .then_some(run.lease_worker_id)
 }
 
 /// Writes one projection operation into a key-value batch, in the layout of
@@ -552,8 +605,10 @@ impl<S: Segment, M: MaterializedStore> Processor<S, M> {
                                 debug!(offset = %last_offset, "Checkpoint saved");
                                 records_since_checkpoint = 0;
 
-                                // Sample processor lag at checkpoint boundaries
-                                if let Ok(tail) = self.segment.tail_offset().await {
+                                // Sample processor lag at checkpoint boundaries,
+                                // against the committed tail so records the quorum
+                                // has not certified yet do not count as lag.
+                                if let Ok(tail) = self.segment.committed_tail_offset().await {
                                     let lag = tail.0.saturating_sub(last_offset.0);
                                     crate::metrics::processor_metrics().processor_lag.record(lag, &[]);
                                 }
@@ -727,8 +782,25 @@ impl<S: Segment, M: MaterializedStore> Processor<S, M> {
         // worker.registered/heartbeat/deregistered no longer
         // produce projection ops — gossip is the routing source of record.
 
+        // A refused instance start is a no-op for the run, as in the
+        // production path.
+        let instance_start = crate::projections::instances::check_decision_on_apply(
+            self.store.as_ref(),
+            record,
+            engine_core::partition_offset::decode_offset(record.offset).0 as u32,
+            existing_run.as_deref(),
+        )
+        .await?;
+        let instance_start_refused = instance_start
+            .as_ref()
+            .is_some_and(|applied| !applied.accepted());
+
         // Collect ops from all projections
-        let run_result = runs::project(record, existing_run.as_deref());
+        let run_result = if instance_start_refused {
+            crate::projections::ProjectionResult { ops: Vec::new() }
+        } else {
+            runs::project(record, existing_run.as_deref())
+        };
         let activation_result = activations::project(record, existing_activation.as_deref())?;
         let mut state_ops = state::project(record);
         state_ops.extend(
@@ -751,6 +823,21 @@ impl<S: Segment, M: MaterializedStore> Processor<S, M> {
         let session_ops = sessions::project(record, existing_session.as_deref());
         let message_ops = messages::project(record, existing_message.as_deref());
         let event_ops = events::project(record);
+        let mut instance_ops = crate::projections::instances::project_record(
+            self.store.as_ref(),
+            record,
+            engine_core::partition_offset::decode_offset(record.offset).0 as u32,
+            existing_run.as_deref(),
+            &run_result,
+        )
+        .await?;
+        if let Some(applied) = instance_start {
+            instance_ops.extend(applied.ops);
+        }
+        instance_ops.extend(
+            crate::projections::instance_messages::project_record(self.store.as_ref(), record)
+                .await?,
+        );
 
         // Dispatch all store operations
         for op in run_result
@@ -766,6 +853,7 @@ impl<S: Segment, M: MaterializedStore> Processor<S, M> {
             .chain(session_ops.iter())
             .chain(message_ops.iter())
             .chain(event_ops.iter())
+            .chain(instance_ops.iter())
         {
             self.dispatch_op(op, journal_record).await?;
         }
@@ -784,13 +872,19 @@ impl<S: Segment, M: MaterializedStore> Processor<S, M> {
             "run.completed" | "run.failed" | "run.cancelled" | "run.paused" | "workflow.paused"
         ) {
             if let Some(tx) = &self.terminal_tx {
+                let lease_id = released_lease_id(record, existing_run.as_deref());
+                let lease_worker_id =
+                    released_lease_worker_id(lease_id.as_deref(), existing_run.as_deref());
                 notify_terminal_event(
                     tx,
                     RunTerminalEvent {
                         run_id: record.run_id.clone(),
+                        project_id: record.project_id.clone(),
                         event_type: record.event_type.clone(),
-                        lease_id: released_lease_id(record, existing_run.as_deref())
-                            .unwrap_or_default(),
+                        lease_id: lease_id.unwrap_or_default(),
+                        lease_worker_id: lease_worker_id.unwrap_or_default(),
+                        // This path observes only; it never leads a partition.
+                        active_leader: false,
                     },
                     None,
                     None,
@@ -1100,6 +1194,36 @@ impl<S: Segment, M: MaterializedStore> Processor<S, M> {
             StoreOp::PutRuntimeWork(_)
             | StoreOp::PutTerminalObligation { .. }
             | StoreOp::DeleteTerminalObligation { .. }
+            | StoreOp::PutInstance { .. }
+            | StoreOp::PutInstanceObligation { .. }
+            | StoreOp::DeleteInstanceObligation { .. }
+            | StoreOp::PutInboxItemContent { .. }
+            | StoreOp::DeleteInboxItemContent { .. }
+            | StoreOp::PutInstanceDeadLetter { .. }
+            | StoreOp::DeleteInstanceDeadLetter { .. }
+            | StoreOp::PutInstanceDeadLetterOp { .. }
+            | StoreOp::DeleteInstanceDeadLetterOp { .. }
+            | StoreOp::PutInstanceResumeRequest { .. }
+            | StoreOp::DeleteInstanceResumeRequest { .. }
+            | StoreOp::PutInstancePrincipals { .. }
+            | StoreOp::PutInstanceTimerKey { .. }
+            | StoreOp::PutInstanceTimerPendingIndexed { .. }
+            | StoreOp::DeleteInstanceTimer { .. }
+            | StoreOp::PutInstanceMessage { .. }
+            | StoreOp::DeleteInstanceMessage { .. }
+            | StoreOp::DeleteInstanceMessageMarker { .. }
+            | StoreOp::PutInstanceMessageSweep { .. }
+            | StoreOp::DeleteInstanceMessageSweep { .. }
+            | StoreOp::PutInstanceTimerCancel { .. }
+            | StoreOp::PutInstanceState { .. }
+            | StoreOp::DeleteInstanceState { .. }
+            | StoreOp::PutInstanceCron { .. }
+            | StoreOp::PutInstanceCronSet { .. }
+            | StoreOp::PutInstanceCronCancel { .. }
+            | StoreOp::PutInstanceWaitingResumeRequest { .. }
+            | StoreOp::PutInstanceWaitingCount { .. }
+            | StoreOp::DeleteInstanceWaitingCount { .. }
+            | StoreOp::DeleteInstanceWaitingResumeRequest { .. }
             | StoreOp::PutDispatchOutbox { .. }
             | StoreOp::DeleteDispatchOutbox { .. }
             | StoreOp::PutRunArchiveIntent { .. }
@@ -1202,6 +1326,8 @@ where
         + ProjectionCheckpointStore
         + DispatchOutboxStore
         + TerminalObligationStore
+        + engine_core::storage_contract::InstanceSupervisorStore
+        + engine_core::storage_contract::TimerWorkStore
         + 'static,
 {
     let checkpoint_key = "processor-partition-0".to_string();
@@ -1254,6 +1380,7 @@ where
         None,
         None,
         projection_committer,
+        None,
         None,
         None,
         None,
@@ -1338,11 +1465,17 @@ pub async fn run_partition_processor_attempt_with_ports<R, C, D>(
     projection_admission: Option<Arc<dyn ProjectionAdmissionGate>>,
     pull_ready_tx: Option<tokio::sync::mpsc::Sender<PullReadyEvent>>,
     demand_dirty_tx: Option<tokio::sync::mpsc::Sender<DemandKeyDirtyEvent>>,
+    archive_index: Option<Arc<dyn ArchiveIndexHook>>,
 ) -> PartitionProcessorExit
 where
     R: ProjectionStateReader + ?Sized + 'static,
     C: ProjectionCheckpointStore + ?Sized + 'static,
-    D: DispatchOutboxStore + TerminalObligationStore + ?Sized + 'static,
+    D: DispatchOutboxStore
+        + TerminalObligationStore
+        + engine_core::storage_contract::InstanceSupervisorStore
+        + engine_core::storage_contract::TimerWorkStore
+        + ?Sized
+        + 'static,
 {
     info!(partition_id, node_id = %node_id, checkpoint_key = %checkpoint_key, "Partition processor starting");
 
@@ -1357,6 +1490,11 @@ where
     // wired or the tail read fails, replay tracking is skipped (no metric).
     let replay_started_at = std::time::Instant::now();
     let replay_start_offset = startup_start_offset.map(|offset| offset.0);
+    // Reads wait on the clock's applied offsets; everything below the
+    // resume point was committed before this processor started.
+    if let (Some(clock), Some(start)) = (lag_clock.as_ref(), startup_start_offset) {
+        clock.seed_applied_through(partition_id, start.0);
+    }
     let replay_target_offset = match startup_replay_target {
         Some(offset) => Some(offset.0),
         None => match segment.as_ref() {
@@ -1458,11 +1596,22 @@ where
         None
     };
 
+    // Woken after a record leaves an always-on agent instance needing its
+    // leader's decision; its sweep repairs a missed wake.
+    let instance_supervisor_wake = Arc::new(tokio::sync::Notify::new());
+
     // Keep terminal recovery in the same supervised processor attempt as the
     // projection and dispatch drainer. It cannot act until replay is complete,
-    // and it is cancelled before a failed attempt relinquishes ownership.
+    // and it is cancelled before a failed attempt relinquishes ownership. The
+    // instance supervisor and the timer poller share its task, so they are
+    // gated, cancelled and failed the same way.
     let mut terminal_supervisor = if let Some(seg) = segment.clone() {
         let store_for_supervisor = dispatch_outbox_store.clone();
+        let store_for_instances = dispatch_outbox_store.clone();
+        let seg_for_instances = seg.clone();
+        let node_id_for_instances = node_id.clone();
+        let replay_ready_for_instances = replay_ready_rx.clone();
+        let wake_for_instances = instance_supervisor_wake.clone();
         let cancel_for_supervisor = cancel.child_token();
         let cancel_for_task = cancel_for_supervisor.clone();
         let node_id_for_supervisor = node_id.clone();
@@ -1470,18 +1619,49 @@ where
             let (_tx, rx) = tokio::sync::watch::channel(true);
             rx
         });
+        let is_leader_for_instances = is_leader_rx_for_supervisor.clone();
+        let cancel_for_instances = cancel_for_task.clone();
+        let store_for_timers = dispatch_outbox_store.clone();
+        let seg_for_timers = seg.clone();
+        let node_id_for_timers = node_id.clone();
+        let replay_ready_for_timers = replay_ready_rx.clone();
+        let is_leader_for_timers = is_leader_rx_for_supervisor.clone();
+        let cancel_for_timers = cancel_for_task.clone();
         let handle = tokio::spawn(async move {
-            crate::terminal_supervisor::run_partition_terminal_supervisor(
-                partition_id,
-                node_id_for_supervisor,
-                store_for_supervisor,
-                seg,
-                replay_ready_rx,
-                is_leader_rx_for_supervisor,
-                cancel_for_task,
-                crate::terminal_supervisor::TerminalSupervisorConfig::default(),
-            )
-            .await;
+            tokio::join!(
+                crate::terminal_supervisor::run_partition_terminal_supervisor(
+                    partition_id,
+                    node_id_for_supervisor,
+                    store_for_supervisor,
+                    seg,
+                    replay_ready_rx,
+                    is_leader_rx_for_supervisor,
+                    cancel_for_task,
+                    crate::terminal_supervisor::TerminalSupervisorConfig::default(),
+                ),
+                crate::instance_supervisor::run_partition_instance_supervisor(
+                    partition_id,
+                    node_id_for_instances,
+                    store_for_instances,
+                    seg_for_instances,
+                    replay_ready_for_instances,
+                    is_leader_for_instances,
+                    wake_for_instances,
+                    cancel_for_instances,
+                    crate::instance_supervisor::InstanceSupervisorConfig::default(),
+                ),
+                // Only this partition's leader fires its timers (ADR-006).
+                crate::timer_poller::run_partition_timer_poller(
+                    partition_id,
+                    node_id_for_timers,
+                    store_for_timers,
+                    seg_for_timers,
+                    replay_ready_for_timers,
+                    is_leader_for_timers,
+                    cancel_for_timers,
+                    crate::timer_poller::TimerPollerConfig::default(),
+                ),
+            );
         });
         Some(AttemptBackgroundTask {
             cancel: cancel_for_supervisor,
@@ -1498,6 +1678,16 @@ where
     // timestamp of the newest applied record.
     let mut next_local_offset = startup_start_offset.map_or(0, |offset| offset.0);
     let mut last_applied_timestamp_ns: Option<i64> = None;
+    // Suspended runs waiting between the record that woke them and a worker
+    // taking them. In memory only: a restart forgets the waits in flight and
+    // just misses their samples.
+    let mut resume_latency = resume_latency::ResumeLatencyTracker::default();
+    let mut resume_prune_ticker = tokio::time::interval(RESUME_TRACKER_PRUNE_INTERVAL);
+    resume_prune_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first local offset this node counts as committed under its own
+    // lead: the committed tail when it last took the lead. `None` while it
+    // follows.
+    let mut led_from_offset: Option<u64> = None;
     let mut lag_sample_ticker = tokio::time::interval(processor_lag::SAMPLE_INTERVAL);
     lag_sample_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -1580,6 +1770,14 @@ where
                     .await;
                 }
             }
+            _ = resume_prune_ticker.tick() => {
+                resume_latency.prune(now_unix_ns());
+                crate::metrics::record_resume_tracker(
+                    partition_id,
+                    resume_latency.len(),
+                    resume_latency.take_skipped(),
+                );
+            }
             item = stream.next() => {
                 match item {
                     Some(Ok(record)) => {
@@ -1620,6 +1818,23 @@ where
                             .map(|rx| *rx.borrow())
                             .unwrap_or(true);
                         let active_leader = side_effects_enabled && is_leader;
+                        // Note where this node's lead begins when it takes
+                        // it: records below the committed tail then were
+                        // committed by the previous leader. Reading the tail
+                        // happens once per election, not per record.
+                        if !is_leader {
+                            led_from_offset = None;
+                        } else if led_from_offset.is_none() {
+                            let tail = match lag_segment.as_ref() {
+                                Some(seg) => seg
+                                    .committed_tail_offset()
+                                    .await
+                                    .ok()
+                                    .map(|tail| tail.0),
+                                None => None,
+                            };
+                            led_from_offset = Some(tail.unwrap_or(record_local_offset));
+                        }
                         let dispatch_outbox_enabled = dispatch_tx.is_some() && segment.is_some();
                         let eff_segment = if active_leader {
                             segment.as_deref()
@@ -1690,6 +1905,43 @@ where
                             }
                         };
 
+                        // Reads that wait for a write wait for this offset,
+                        // so it is stamped only once the commit is visible.
+                        if let Some(ref clock) = lag_clock {
+                            clock.record_applied_offset(partition_id, record.offset.0);
+                        }
+
+                        // Reaction-time histograms. Every replica tracks
+                        // waits, so a new leader can time the ones already in
+                        // flight; `reaction_sampling` decides what this node
+                        // records.
+                        let sampling = crate::metrics::reaction_sampling(
+                            side_effects_enabled,
+                            is_leader,
+                            record_local_offset,
+                            led_from_offset,
+                        );
+                        if let Some(role) = sampling.commit_to_apply_role {
+                            crate::metrics::record_commit_to_apply(
+                                &record,
+                                partition_id,
+                                role,
+                                processed.projection_committed_at_ns,
+                            );
+                        }
+                        if let Some(step) = processed.resume_step {
+                            if let Some(sample) = resume_latency.observe(
+                                &record.run_id,
+                                step,
+                                record.timestamp_ns,
+                                processed.projection_committed_at_ns,
+                            ) {
+                                if sampling.resume {
+                                    crate::metrics::record_resume_event_to_assignment(sample);
+                                }
+                            }
+                        }
+
                         // Wake only after the atomic projection commit has
                         // made the durable row visible. Notify retains a
                         // permit if the drainer is between scans; its timer
@@ -1697,6 +1949,25 @@ where
                         // signals and rows recovered after restart.
                         if processed.dispatch_outbox_inserted {
                             dispatch_outbox_notify.notify_one();
+                        }
+                        if processed.instance_obligation_put {
+                            instance_supervisor_wake.notify_one();
+                        }
+
+                        // The archive index is derived from committed records
+                        // alone, so it takes each one after its projection
+                        // commit, replay included. Its failures stay in the
+                        // index and never stop this loop.
+                        if let Some(index) = archive_index.as_ref() {
+                            let started_at = std::time::Instant::now();
+                            index
+                                .record_committed(partition_id, record_local_offset, &record)
+                                .await;
+                            crate::metrics::record_processor_stage_duration(
+                                &record.event_type,
+                                "archive_index",
+                                started_at,
+                            );
                         }
 
                         // The request-local append path can only wake parked
@@ -1772,11 +2043,17 @@ where
                                     tx,
                                     RunTerminalEvent {
                                         run_id: record_ref.run_id.clone(),
+                                        project_id: record_ref.project_id.clone(),
                                         event_type: record_ref.event_type.clone(),
                                         lease_id: processed
                                             .terminal_lease_id
                                             .clone()
                                             .unwrap_or_default(),
+                                        lease_worker_id: processed
+                                            .terminal_lease_worker_id
+                                            .clone()
+                                            .unwrap_or_default(),
+                                        active_leader,
                                     },
                                     Some(partition_id),
                                     Some(&node_id),
@@ -2016,6 +2293,11 @@ async fn append_and_cache(
 async fn append_processor_side_effect(seg: &dyn Segment, record: Record) -> EngineResult<Offset> {
     append_and_cache(seg, record, None).await
 }
+
+/// How often a partition processor prunes its resume tracker and reports
+/// its size. Pruning walks every tracked wait, so it runs on its own timer
+/// rather than per record.
+const RESUME_TRACKER_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn build_timer_resume_record(
     fired_record: &Record,
@@ -2421,10 +2703,26 @@ pub async fn process_record_standalone_with_checkpoint<R: ProjectionStateReader 
         read_existing_start,
     );
 
+    // A supervisor's start for an always-on agent instance takes effect only if
+    // the instance can still take it as the record is applied. A refused start
+    // is a no-op for the run: no projection, no dispatch.
+    let instance_start = crate::projections::instances::check_decision_on_apply(
+        store,
+        record,
+        partition_id,
+        existing_run.as_deref(),
+    )
+    .await?;
+    let instance_start_refused = instance_start
+        .as_ref()
+        .is_some_and(|applied| !applied.accepted());
+
     // Orchestrator decisions use pre-projection run state for replay-safe
     // deduplication. Dispatch decisions are materialized as durable outbox
     // rows; retry decisions still append a new run.queued from the leader.
-    let orchestration_action = if dispatch_outbox_enabled || side_effect_segment.is_some() {
+    let orchestration_action = if instance_start_refused {
+        None
+    } else if dispatch_outbox_enabled || side_effect_segment.is_some() {
         let action = crate::orchestrator::evaluate(record, existing_run.as_deref());
         crate::orchestrator::log_action(&action);
         Some(action)
@@ -2439,7 +2737,11 @@ pub async fn process_record_standalone_with_checkpoint<R: ProjectionStateReader 
         record_processor_op_counts, record_processor_stage_duration, time_projection,
     };
     let project_start = std::time::Instant::now();
-    let run_result = time_projection("runs", || runs::project(record, existing_run.as_deref()));
+    let run_result = if instance_start_refused {
+        crate::projections::ProjectionResult { ops: Vec::new() }
+    } else {
+        time_projection("runs", || runs::project(record, existing_run.as_deref()))
+    };
     let activation_result = time_projection("activations", || {
         activations::project(record, existing_activation.as_deref())
     })?;
@@ -2468,6 +2770,26 @@ pub async fn process_record_standalone_with_checkpoint<R: ProjectionStateReader 
         messages::project(record, existing_message.as_deref())
     });
     let event_ops = time_projection("events", || events::project(record));
+    // The instance's record and obligation commit with the record that
+    // changes them: an item, a stop or lift, or an instance-owned run ending.
+    let mut instance_ops = crate::projections::instances::project_record(
+        store,
+        record,
+        partition_id,
+        existing_run.as_deref(),
+        &run_result,
+    )
+    .await?;
+    if let Some(applied) = instance_start {
+        instance_ops.extend(applied.ops);
+    }
+    // A message's entry in its instance's history moves on with the record
+    // that records it, matches it or delivers it.
+    instance_ops
+        .extend(crate::projections::instance_messages::project_record(store, record).await?);
+    let instance_obligation_put = instance_ops
+        .iter()
+        .any(|op| matches!(op, StoreOp::PutInstanceObligation { .. }));
     record_processor_stage_duration(&record.event_type, "project", project_start);
 
     // Every projection op for this record commits in one atomic RocksDB
@@ -2600,6 +2922,8 @@ pub async fn process_record_standalone_with_checkpoint<R: ProjectionStateReader 
         .any(|op| matches!(op, StoreOp::PutDispatchOutbox { .. }));
 
     let terminal_lease_id = released_lease_id(record, existing_run.as_deref());
+    let terminal_lease_worker_id =
+        released_lease_worker_id(terminal_lease_id.as_deref(), existing_run.as_deref());
     let projected_run_for_metrics = run_result
         .run_data()
         .and_then(|data| engine_proto::Run::decode(data).ok());
@@ -2615,6 +2939,7 @@ pub async fn process_record_standalone_with_checkpoint<R: ProjectionStateReader 
             + session_ops.len()
             + message_ops.len()
             + event_ops.len()
+            + instance_ops.len()
             + orchestration_ops.len(),
     );
     all_ops.extend(run_result.ops);
@@ -2628,6 +2953,7 @@ pub async fn process_record_standalone_with_checkpoint<R: ProjectionStateReader 
     all_ops.extend(session_ops);
     all_ops.extend(message_ops);
     all_ops.extend(event_ops);
+    all_ops.extend(instance_ops);
     all_ops.extend(orchestration_ops);
 
     let dirty_demand_keys = dirty_demand_keys(record, &all_ops)?;
@@ -2651,6 +2977,7 @@ pub async fn process_record_standalone_with_checkpoint<R: ProjectionStateReader 
         record_processor_stage_duration(&record.event_type, "write_batch", write_start);
         result?;
     }
+    let projection_committed_at_ns = now_unix_ns();
     record_processor_op_counts(&record.event_type, store_op_count, backend_op_count);
     if let Some(run) = projected_run_for_metrics.as_ref() {
         crate::metrics::record_pull_hotpath_durations(record, run, partition_id);
@@ -2663,15 +2990,29 @@ pub async fn process_record_standalone_with_checkpoint<R: ProjectionStateReader 
         .flatten();
     let processed = ProcessedRecord {
         terminal_lease_id,
+        terminal_lease_worker_id,
         terminal_event_accepted: matches!(
             record.event_type.as_str(),
             "run.completed" | "run.failed" | "run.cancelled" | "run.paused" | "workflow.paused"
         ),
         cache_journal_record: true,
         dispatch_outbox_inserted,
+        instance_obligation_put,
         dirty_demand_keys,
         removed_pending_run,
         llm_event,
+        resume_step: resume_latency::resume_step(
+            record,
+            resume_latency::needs_pause_state(&record.event_type)
+                && existing_run
+                    .as_deref()
+                    .and_then(|data| Run::decode(data).ok())
+                    .is_some_and(|run| run.status == "paused"),
+            projected_run_for_metrics
+                .as_ref()
+                .map(|run| run.status.as_str()),
+        ),
+        projection_committed_at_ns,
     };
 
     if side_effect_segment.is_none() {
@@ -2726,10 +3067,13 @@ pub async fn process_record_standalone_with_checkpoint<R: ProjectionStateReader 
         None => {}
     }
 
-    if let (Some(seg), Some(resume_record)) = (
+    if let (Some(seg), Some(mut resume_record)) = (
         side_effect_segment,
         build_timer_resume_record(record, existing_run.as_deref(), existing_timer.as_deref()),
     ) {
+        // An always-on agent instance's run is resumed by its supervisor; the
+        // timer firing only records the request.
+        engine_core::instance::defer_instance_resume(&mut resume_record);
         append_processor_side_effect(seg, resume_record)
             .await
             .map_err(|error| {
@@ -2824,38 +3168,118 @@ async fn runtime_event_capture<R: ProjectionStateReader + ?Sized>(
     result: &crate::projections::ProjectionResult,
 ) -> EngineResult<Vec<StoreOp>> {
     use engine_core::{
-        runtime_events::{Configuration, Event, MatchIntent},
+        runtime_events::{
+            Configuration, Event, MatchIntent, ProjectEventSource, APPROVAL_REQUESTED_EVENT_TYPE,
+        },
         runtime_work::{RuntimeWork, WorkKind},
     };
-    if !is_terminal_event(record) {
+    // An agent instance's message is an event as a run's ending is: matched
+    // against the project's subscriptions, which deliver it.
+    let message = record.event_type == engine_core::instance::INSTANCE_MESSAGE_EVENT;
+    // A committed approval wait is announced as approval.requested. Only the
+    // runtime writes approval.waiting; a worker can append a record named
+    // approval.requested, so that name is never a source.
+    let approval = record.event_type == engine_core::tool_policy::APPROVAL_WAITING_EVENT;
+    if !message && !approval && !is_terminal_event(record) {
         return Ok(vec![]);
     }
-    // A duplicate or rejected lifecycle record has no new Run projection.
-    let Some(bytes) = result.run_data() else {
-        return Ok(vec![]);
+    let approval_source = if approval {
+        let data: serde_json::Value = match serde_json::from_slice(&record.data) {
+            Ok(data) => data,
+            Err(_) => return Ok(vec![]),
+        };
+        let Some(wait_id) = data.get("wait_id").and_then(|value| value.as_str()) else {
+            return Ok(vec![]);
+        };
+        Some(ProjectEventSource {
+            event_type: APPROVAL_REQUESTED_EVENT_TYPE.into(),
+            event_key: wait_id.to_string(),
+            data,
+        })
+    } else {
+        None
     };
-    let run = engine_proto::Run::decode(bytes)
-        .map_err(|error| EngineError::Storage(error.to_string()))?;
-    let Some(head) = store
+    // A duplicate or rejected lifecycle record has no new Run projection.
+    let run = if message {
+        None
+    } else if approval {
+        // The waiting run, as this record leaves it.
+        let bytes = match result.run_data() {
+            Some(bytes) => bytes.to_vec(),
+            None => match ProjectionStateReader::load_projection_run(
+                store,
+                &record.project_id,
+                &record.run_id,
+            )
+            .await?
+            {
+                Some(bytes) => bytes,
+                None => return Ok(vec![]),
+            },
+        };
+        Some(
+            engine_proto::Run::decode(bytes.as_slice())
+                .map_err(|error| EngineError::Storage(error.to_string()))?,
+        )
+    } else {
+        let Some(bytes) = result.run_data() else {
+            return Ok(vec![]);
+        };
+        Some(
+            engine_proto::Run::decode(bytes)
+                .map_err(|error| EngineError::Storage(error.to_string()))?,
+        )
+    };
+    let configuration: Configuration = match store
         .load_projection_event_configuration(partition_id, &record.project_id)
         .await?
-    else {
+    {
+        Some(head) => {
+            head.validate()?;
+            serde_json::from_value(head.payload)
+                .map_err(|error| EngineError::Storage(error.to_string()))?
+        }
+        // A message is matched even in a project with no configuration: the
+        // match ends with no delivery, so the message shows Undeliverable
+        // with no_destination instead of waiting unseen.
+        None if message => match record.metadata.get("workspace_id") {
+            Some(workspace_id) => Configuration::unconfigured(&record.project_id, workspace_id),
+            // Every send copies its run's workspace, so this is a record
+            // written some other way; say so rather than leave it Queued
+            // unseen.
+            None => {
+                warn!(
+                    run_id = %record.run_id,
+                    "a message without a workspace id can't be matched; it stays queued"
+                );
+                return Ok(vec![]);
+            }
+        },
         // Before the first durable configuration barrier, the project is not
         // activated in this source scope. This is not an empty applied revision.
-        return Ok(vec![]);
+        None => return Ok(vec![]),
     };
-    head.validate()?;
-    let configuration: Configuration = serde_json::from_value(head.payload)
-        .map_err(|error| EngineError::Storage(error.to_string()))?;
     let (_, terminal_offset) = engine_core::partition_offset::decode_offset(record.offset);
-    let Some(event) = Event::from_terminal(
-        &configuration,
-        &run,
-        &record.event_type,
-        partition_id,
-        terminal_offset,
-        record.timestamp_ns,
-    ) else {
+    let event = match (&run, approval_source) {
+        (Some(run), Some(source)) => Event::from_project_event(
+            &configuration,
+            run,
+            source,
+            partition_id,
+            terminal_offset,
+            record.timestamp_ns,
+        ),
+        (Some(run), None) => Event::from_terminal(
+            &configuration,
+            run,
+            &record.event_type,
+            partition_id,
+            terminal_offset,
+            record.timestamp_ns,
+        ),
+        (None, _) => Event::from_message(&configuration, record, partition_id, terminal_offset),
+    };
+    let Some(event) = event else {
         return Ok(vec![]);
     };
     let work = RuntimeWork {
@@ -3005,6 +3429,55 @@ mod tests {
         async fn admit(&self, _evidence: ProjectionAdmissionEvidence) -> EngineResult<()> {
             panic!("an already-admitted generation must not be admitted again")
         }
+    }
+
+    fn leased_run(lease_id: &str, lease_worker_id: &str) -> Vec<u8> {
+        engine_proto::Run {
+            lease_id: lease_id.to_string(),
+            lease_worker_id: lease_worker_id.to_string(),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    fn cancelled_record() -> Record {
+        Record {
+            offset: Offset(0),
+            project_id: "p1".to_string(),
+            run_id: "r1".to_string(),
+            event_type: "run.cancelled".to_string(),
+            data: Bytes::new(),
+            timestamp_ns: 0,
+            step_key: None,
+            correlation_id: None,
+            parent_event_id: None,
+            metadata: HashMap::new(),
+            data_type: "json".to_string(),
+            data_checksum: None,
+            data_compressed: false,
+        }
+    }
+
+    #[test]
+    fn cancellation_names_the_worker_holding_the_released_lease() {
+        let existing = leased_run("lease-1", "pull-worker");
+        let record = cancelled_record();
+        let lease_id = released_lease_id(&record, Some(&existing));
+        assert_eq!(lease_id.as_deref(), Some("lease-1"));
+        assert_eq!(
+            released_lease_worker_id(lease_id.as_deref(), Some(&existing)).as_deref(),
+            Some("pull-worker")
+        );
+    }
+
+    #[test]
+    fn terminal_record_from_an_older_lease_names_no_worker() {
+        let existing = leased_run("lease-2", "new-worker");
+        assert_eq!(
+            released_lease_worker_id(Some("lease-1"), Some(&existing)),
+            None
+        );
+        assert_eq!(released_lease_worker_id(None, Some(&existing)), None);
     }
 
     #[tokio::test]

@@ -386,38 +386,7 @@ pub fn from_engine_record(
     let decoded = decode_journal_record(&record.data)?;
     validate_journal_record_payload(&decoded)?;
     let envelope = journal_identity(&decoded)?;
-    let expected_parent = (!envelope.parent_activation_id.is_empty())
-        .then_some(envelope.parent_activation_id.as_str());
-    if envelope.event_type != record.event_type
-        || envelope.project_id != record.project_id
-        || envelope.run_id != record.run_id
-        || record.metadata.get(META_ACTIVATION_ID) != Some(&envelope.activation_id)
-        || record
-            .metadata
-            .get(META_ACTIVATION_ATTEMPT)
-            .map(String::as_str)
-            != Some(envelope.attempt.to_string().as_str())
-        || record
-            .metadata
-            .get(META_ACTIVATION_TRANSITION)
-            .map(String::as_str)
-            != Some(envelope.transition)
-        || record
-            .metadata
-            .get(META_ACTIVATION_KIND)
-            .map(String::as_str)
-            != Some(envelope.kind.to_string().as_str())
-        || record.metadata.get(META_DISPLAY_PARENT).map(String::as_str)
-            != decoded
-                .event
-                .as_ref()
-                .and_then(Event::display_parent_correlation_id)
-        || record.correlation_id.as_deref() != Some(envelope.activation_id.as_str())
-        || record.parent_event_id.as_deref() != expected_parent
-        || record.step_key.as_deref() != Some(envelope.stable_key.as_str())
-        || record.data_type != "json"
-        || record.data_compressed
-    {
+    if !envelope_matches_record(record, &decoded, &envelope) {
         return Err(ActivationError::InvalidArgument(
             "activation record envelope does not match canonical payload".to_string(),
         ));
@@ -435,6 +404,56 @@ pub fn from_engine_record(
         });
     }
     Ok(Some(decoded))
+}
+
+/// Whether the record's envelope fields agree with its decoded payload. Kept
+/// in one place so append validation and the decode-once check below cannot
+/// drift apart.
+fn envelope_matches_record(
+    record: &Record,
+    decoded: &ActivationJournalRecord,
+    envelope: &Envelope,
+) -> bool {
+    let expected_parent = (!envelope.parent_activation_id.is_empty())
+        .then_some(envelope.parent_activation_id.as_str());
+    envelope.event_type == record.event_type
+        && envelope.project_id == record.project_id
+        && envelope.run_id == record.run_id
+        && record.metadata.get(META_ACTIVATION_ID) == Some(&envelope.activation_id)
+        && record
+            .metadata
+            .get(META_ACTIVATION_ATTEMPT)
+            .map(String::as_str)
+            == Some(envelope.attempt.to_string().as_str())
+        && record
+            .metadata
+            .get(META_ACTIVATION_TRANSITION)
+            .map(String::as_str)
+            == Some(envelope.transition)
+        && record
+            .metadata
+            .get(META_ACTIVATION_KIND)
+            .map(String::as_str)
+            == Some(envelope.kind.to_string().as_str())
+        && record.metadata.get(META_DISPLAY_PARENT).map(String::as_str)
+            == decoded
+                .event
+                .as_ref()
+                .and_then(Event::display_parent_correlation_id)
+        && record.correlation_id.as_deref() == Some(envelope.activation_id.as_str())
+        && record.parent_event_id.as_deref() == expected_parent
+        && record.step_key.as_deref() == Some(envelope.stable_key.as_str())
+        && record.data_type == "json"
+        && !record.data_compressed
+}
+
+/// Whether `decoded` is the payload of `record`: every envelope check
+/// `from_engine_record` makes except the checksum, which validation already
+/// verified against these bytes. A caller handed a payload decoded earlier
+/// uses it to refuse one paired with the wrong record.
+pub(crate) fn payload_belongs_to(record: &Record, decoded: &ActivationJournalRecord) -> bool {
+    journal_identity(decoded)
+        .is_ok_and(|envelope| envelope_matches_record(record, decoded, &envelope))
 }
 
 /// A marked record must carry a valid canonical payload. Used by append

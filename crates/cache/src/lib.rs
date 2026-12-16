@@ -529,12 +529,12 @@ impl RecordCache {
         from_offset: Offset,
     ) -> Option<Vec<Arc<Record>>> {
         let key = (project_id.to_string(), run_id.to_string());
+        // `put` keeps each run's records in offset order, so the suffix is
+        // found by binary search: a status read of a long run copies only
+        // its newest records.
         self.entries.get(&key).map(|records| {
-            records
-                .iter()
-                .filter(|r| r.offset.0 >= from_offset.0)
-                .cloned()
-                .collect()
+            let start = records.partition_point(|r| r.offset.0 < from_offset.0);
+            records[start..].to_vec()
         })
     }
 

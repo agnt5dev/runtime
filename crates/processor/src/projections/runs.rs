@@ -7,7 +7,7 @@ use engine_core::journal_contract::META_CONTINUATION_B64;
 use engine_core::lease_fence::{
     lease_fence, resume_source_id, strip_reserved_fence_metadata, LeaseFenceKind,
     RUN_LEASE_RENEWED_EVENT, RUN_META_DISPATCH_GENERATION, RUN_META_LEASE_ATTEMPT,
-    RUN_META_LEASE_SESSION_HASH,
+    RUN_META_LEASE_SESSION_HASH, RUN_META_LEASE_SESSION_ORDER,
 };
 use engine_core::partition_offset::decode_offset;
 use engine_core::types::Record;
@@ -486,6 +486,21 @@ pub fn project(record: &Record, existing_run: Option<&[u8]>) -> ProjectionResult
                         run_data: data.clone(),
                     })
                 }
+                // A run that paused with its run time limit used up stays in
+                // the supervisor's scan, so it fails now rather than whenever
+                // something resumes it. A paused run holds no lease, so the
+                // time at which it is checked doesn't matter.
+                Some(RunStatus::Paused)
+                    if crate::terminal_supervisor::run_time_limit_reached(
+                        &run,
+                        record.timestamp_ns / 1_000_000,
+                    ) =>
+                {
+                    ops.push(StoreOp::PutTerminalObligation {
+                        partition_id: partition_id as u32,
+                        run_data: data.clone(),
+                    })
+                }
                 Some(
                     RunStatus::Paused
                     | RunStatus::Completed
@@ -860,6 +875,16 @@ fn stamp_dispatch_generation(run: &mut Run, record: &Record) {
         engine_core::dispatch_generation::DispatchGeneration::from_journal_offset(record.offset)
             .into_string(),
     );
+    // A run that must run alone waits for an idle worker afresh each time it
+    // becomes dispatchable again.
+    if run_state_machine::must_run_alone(&run.metadata) {
+        let queued_at_ms = record.timestamp_ns / 1_000_000;
+        run.metadata.insert(
+            run_state_machine::RUN_ALONE_QUEUED_AT_MS_META.to_string(),
+            queued_at_ms.to_string(),
+        );
+        run_state_machine::note_run_alone_queued(queued_at_ms);
+    }
 }
 
 fn apply_queued(
@@ -907,25 +932,29 @@ fn apply_queued(
         }
     };
 
-    // The termination history is the projection's own: a retry keeps the
-    // run's, and a new run starts without one whatever its caller sent.
-    let lease_history = authorized_failed_retry
-        .then(|| {
+    // The termination history and whether the run must run alone are the
+    // projection's own: a retry keeps the run's, and a new run starts without
+    // them whatever its caller sent.
+    let kept = if authorized_failed_retry {
+        [
+            run_state_machine::LEASE_WORKER_TERMINATIONS_META,
+            run_state_machine::RUN_ALONE_QUEUED_AT_MS_META,
+        ]
+        .into_iter()
+        .filter_map(|key| {
             run.metadata
-                .get(run_state_machine::LEASE_WORKER_TERMINATIONS_META)
-                .cloned()
+                .get(key)
+                .map(|value| (key.to_string(), value.clone()))
         })
-        .flatten();
+        .collect()
+    } else {
+        Vec::new()
+    };
     // Preserve the original run metadata so pull-based dispatch can rebuild
     // the same execution context the gateway submitted.
     run.metadata = record.metadata.clone();
     run_state_machine::strip_runtime_lease_loss_metadata(&mut run.metadata);
-    if let Some(history) = lease_history {
-        run.metadata.insert(
-            run_state_machine::LEASE_WORKER_TERMINATIONS_META.to_string(),
-            history,
-        );
-    }
+    run.metadata.extend(kept);
     stamp_dispatch_generation(&mut run, record);
 
     // Extract component info from metadata
@@ -1040,16 +1069,34 @@ fn apply_assigned(record: &Record, existing: Option<&[u8]>) -> Vec<u8> {
             {
                 run.lease_timeout_ms = timeout;
             }
-            // Persist the function's limit at grant time, before a worker can
-            // die without returning its retry metadata in a completion.
+            // Persist the run's limits at grant time, before a worker can die
+            // without returning its retry metadata in a completion. The run
+            // time limit stays on the run for the terminal supervisor, and the cost
+            // cap for the engine service, which reserves model calls against it.
             for key in [
                 RUN_META_LEASE_SESSION_HASH,
                 RUN_META_LEASE_ATTEMPT,
                 "max_attempts",
+                run_state_machine::RUN_TIME_LIMIT_MS_META,
+                engine_core::run_spend::RUN_COST_CAP_MICROS_META,
             ] {
                 if let Some(value) = record.metadata.get(key) {
                     run.metadata.insert(key.to_string(), value.clone());
                 }
+            }
+            // Where the granted session sits in its worker's session order, so
+            // the service can tell the worker's newer session from an older
+            // one. A fresh lease that doesn't carry it, such as one granted by
+            // a node that predates it, must not inherit the previous lease's.
+            match record.metadata.get(RUN_META_LEASE_SESSION_ORDER) {
+                Some(value) => {
+                    run.metadata
+                        .insert(RUN_META_LEASE_SESSION_ORDER.to_string(), value.clone());
+                }
+                None if !is_renewal => {
+                    run.metadata.remove(RUN_META_LEASE_SESSION_ORDER);
+                }
+                None => {}
             }
             // `run.assigned` is the authoritative dispatch decision. Preserve
             // its explicit mode so the service does not mistake a lease-backed
@@ -1094,9 +1141,26 @@ fn apply_lease_expired(record: &Record, existing: Option<&[u8]>) -> Vec<u8> {
             reason,
         );
     }
+    // Once marked, the run runs alone for the rest of its attempts; the
+    // generation stamp below starts its wait for an idle worker.
+    if record
+        .metadata
+        .get(run_state_machine::RUN_ALONE_META)
+        .is_some_and(|value| value == "true")
+    {
+        run.metadata.insert(
+            run_state_machine::RUN_ALONE_QUEUED_AT_MS_META.to_string(),
+            String::new(),
+        );
+    }
     run.status = "queued".to_string();
-    run.attempt = run.attempt.saturating_add(1);
-    clear_lease_fields(&mut run);
+    // A recovery fence takes the lease back because the journal may have
+    // lost writes, not because the attempt failed: the run keeps its budget,
+    // as after an infrastructure failover.
+    if !engine_core::recovery_fence::is_fence_record(record) {
+        run.attempt = run.attempt.saturating_add(1);
+    }
+    end_lease(&mut run, record);
     stamp_dispatch_generation(&mut run, record);
     run.encode_to_vec()
 }
@@ -1204,7 +1268,7 @@ fn apply_completed(record: &Record, existing: Option<&[u8]>) -> Vec<u8> {
     }
     // Terminal state releases the lease. The diff-driven projection logic
     // picks up the cleared lease fields and emits RemoveLeaseIndex.
-    clear_lease_fields(&mut run);
+    end_lease(&mut run, record);
 
     run.encode_to_vec()
 }
@@ -1305,7 +1369,7 @@ fn apply_failed(record: &Record, existing: Option<&[u8]>) -> Vec<u8> {
     }
 
     // Terminal state releases the lease.
-    clear_lease_fields(&mut run);
+    end_lease(&mut run, record);
 
     run.encode_to_vec()
 }
@@ -1319,6 +1383,8 @@ fn public_metadata(record: &Record) -> std::collections::HashMap<String, String>
     let mut metadata = record.metadata.clone();
     strip_reserved_fence_metadata(&mut metadata);
     metadata.remove(run_state_machine::LEASE_WORKER_TERMINATIONS_META);
+    metadata.remove(run_state_machine::RUN_ALONE_META);
+    metadata.remove(run_state_machine::RUN_ALONE_QUEUED_AT_MS_META);
     metadata
 }
 
@@ -1326,7 +1392,7 @@ fn apply_terminalizing(record: &Record, existing: Option<&[u8]>) -> Vec<u8> {
     let mut run = load_or_default(existing, record);
     run.status = "terminalizing".to_string();
     run.metadata.extend(public_metadata(record));
-    clear_lease_fields(&mut run);
+    end_lease(&mut run, record);
     run.encode_to_vec()
 }
 
@@ -1359,7 +1425,7 @@ fn apply_paused(record: &Record, existing: Option<&[u8]>) -> Vec<u8> {
     // from re-dispatching the run while it sits paused — the diff-driven
     // projection logic emits RemoveLeaseIndex once these fields clear,
     // which deletes the secondary-index entry the sweeper scans.
-    clear_lease_fields(&mut run);
+    end_lease(&mut run, record);
     run.encode_to_vec()
 }
 
@@ -1439,9 +1505,18 @@ fn apply_cancelled(record: &Record, existing: Option<&[u8]>) -> Vec<u8> {
         let start_ns = started_at.seconds * 1_000_000_000 + started_at.nanos as i64;
         run.duration_ms = (record.timestamp_ns - start_ns) / 1_000_000;
     }
+    // A cancel the runtime makes, such as at the run's cost cap, says why on
+    // its record; the run keeps it so the runs API can show it. Nothing else
+    // is copied: a caller's cancel carries no reason.
+    if let Some(reason) = record.metadata.get(run_state_machine::TERMINAL_REASON_META) {
+        run.metadata.insert(
+            run_state_machine::TERMINAL_REASON_META.to_string(),
+            reason.clone(),
+        );
+    }
 
     // Terminal state releases the lease.
-    clear_lease_fields(&mut run);
+    end_lease(&mut run, record);
 
     run.encode_to_vec()
 }
@@ -1686,6 +1761,26 @@ fn stamp_terminal_obligation_position(run_data: &mut Vec<u8>, record: &Record) {
     *run_data = run.encode_to_vec();
 }
 
+/// End the lease the run holds at the record's time, adding the time it was
+/// held to `held_ms`, the run's running time. Only lease time counts, so a run
+/// waiting for a worker or a signal uses none of its run time limit, and the
+/// count stops at the lease's expiry: an expiry recorded late, after a gap in
+/// the supervisor's sweep, doesn't add a dead worker's time. Journal
+/// timestamps make every replica and every rebuild count the same.
+fn end_lease(run: &mut Run, record: &Record) {
+    if run.lease_created_at_ms > 0 {
+        let recorded_at_ms = record.timestamp_ns / 1_000_000;
+        let ended_at_ms = if run.lease_expires_at_ms > 0 {
+            recorded_at_ms.min(run.lease_expires_at_ms)
+        } else {
+            recorded_at_ms
+        };
+        let held = ended_at_ms.saturating_sub(run.lease_created_at_ms).max(0);
+        run.held_ms = run.held_ms.saturating_add(held);
+    }
+    clear_lease_fields(run);
+}
+
 /// Clear the five lease fields on the Run proto. Called from all terminal
 /// apply_* helpers so the diff-driven projection logic emits RemoveLeaseIndex
 /// when a lease-backed run completes / fails / is cancelled.
@@ -1699,6 +1794,7 @@ fn clear_lease_fields(run: &mut Run) {
     run.lease_created_at_ms = 0;
     run.lease_timeout_ms = 0;
     run.metadata.remove(RUN_META_LEASE_SESSION_HASH);
+    run.metadata.remove(RUN_META_LEASE_SESSION_ORDER);
     run.metadata.remove(RUN_META_LEASE_ATTEMPT);
 }
 
@@ -3112,6 +3208,100 @@ mod tests {
         );
     }
 
+    /// A pull grant's session order rides with the lease it was recorded for:
+    /// copied by the grant that carries it, dropped by a fresh grant that
+    /// doesn't (a node that predates it), and cleared with the lease.
+    #[test]
+    fn lease_session_order_follows_its_own_lease() {
+        let assigned = |lease_id: &str, session_hash: &str, order: Option<&str>| {
+            let mut record = make_record("run.assigned", 2_000_000_000, "{}");
+            for (key, value) in [
+                ("lease_id", lease_id),
+                ("lease_worker_id", "worker-1"),
+                ("lease_expires_at_ms", "120000"),
+                ("lease_timeout_ms", "60000"),
+                (RUN_META_LEASE_SESSION_HASH, session_hash),
+            ] {
+                record.metadata.insert(key.to_string(), value.to_string());
+            }
+            if let Some(order) = order {
+                record
+                    .metadata
+                    .insert(RUN_META_LEASE_SESSION_ORDER.to_string(), order.to_string());
+            }
+            record
+        };
+        let queued_with = |metadata: &[(&str, &str)]| {
+            let mut run = Run {
+                project_id: "t1".into(),
+                run_id: "r1".into(),
+                status: "queued".into(),
+                ..Default::default()
+            };
+            for (key, value) in metadata {
+                run.metadata.insert(key.to_string(), value.to_string());
+            }
+            run.encode_to_vec()
+        };
+
+        let granted = Run::decode(
+            project(
+                &assigned("lease-1", "hash-1", Some("1000:r1:hash-1")),
+                Some(&queued_with(&[])),
+            )
+            .run_data()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            granted
+                .metadata
+                .get(RUN_META_LEASE_SESSION_ORDER)
+                .map(String::as_str),
+            Some("1000:r1:hash-1")
+        );
+
+        // A later grant from a node that predates the order must not inherit
+        // the previous lease's.
+        let regranted = Run::decode(
+            project(
+                &assigned("lease-2", "hash-2", None),
+                Some(&queued_with(&[
+                    (RUN_META_LEASE_SESSION_HASH, "hash-1"),
+                    (RUN_META_LEASE_SESSION_ORDER, "1000:r1:hash-1"),
+                ])),
+            )
+            .run_data()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            regranted
+                .metadata
+                .get(RUN_META_LEASE_SESSION_HASH)
+                .map(String::as_str),
+            Some("hash-2")
+        );
+        assert!(!regranted
+            .metadata
+            .contains_key(RUN_META_LEASE_SESSION_ORDER));
+
+        let completed = Run::decode(
+            project(
+                &make_record("run.completed", 3_000_000_000, r#"{"output_data":1}"#),
+                Some(&granted.encode_to_vec()),
+            )
+            .run_data()
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(completed.lease_id.is_empty());
+        assert!(!completed.metadata.contains_key(RUN_META_LEASE_SESSION_HASH));
+        assert!(!completed
+            .metadata
+            .contains_key(RUN_META_LEASE_SESSION_ORDER));
+    }
+
     #[test]
     fn duplicate_assigned_does_not_replace_existing_lease() {
         let existing = Run {
@@ -3417,6 +3607,35 @@ mod tests {
         );
     }
 
+    // FLEET-94: a run the runtime cancelled at its cost cap keeps the reason
+    // its cancel names, so the runs API shows it; a cancel naming none adds
+    // none.
+    #[test]
+    fn a_cancel_keeps_the_terminal_reason_it_names() {
+        let started = run_with_active_lease("started", "worker-4", 555);
+        let mut capped = make_record("run.cancelled", 4_000_000_000, "{}");
+        capped.metadata.insert(
+            run_state_machine::TERMINAL_REASON_META.to_string(),
+            "run_cost_cap".to_string(),
+        );
+        let result = project(&capped, Some(&started));
+        let cancelled = Run::decode(result.run_data().unwrap()).unwrap();
+        assert_eq!(
+            cancelled
+                .metadata
+                .get(run_state_machine::TERMINAL_REASON_META)
+                .map(String::as_str),
+            Some("run_cost_cap")
+        );
+
+        let plain = make_record("run.cancelled", 4_000_000_000, "{}");
+        let result = project(&plain, Some(&started));
+        let cancelled = Run::decode(result.run_data().unwrap()).unwrap();
+        assert!(!cancelled
+            .metadata
+            .contains_key(run_state_machine::TERMINAL_REASON_META));
+    }
+
     #[test]
     fn terminal_without_lease_emits_no_lease_ops() {
         // A run that was never lease-backed must not
@@ -3488,6 +3707,112 @@ mod tests {
     }
 
     #[test]
+    fn a_run_an_out_of_memory_kill_isolates_runs_alone_for_its_remaining_attempts() {
+        let queued_at = |run: &Run| {
+            run.metadata
+                .get(run_state_machine::RUN_ALONE_QUEUED_AT_MS_META)
+                .cloned()
+        };
+        let started = |attempt: u32| Run {
+            project_id: "t1".into(),
+            run_id: "r1".into(),
+            status: "started".into(),
+            lease_id: format!("lease-{attempt}"),
+            lease_worker_id: "worker-1".into(),
+            attempt,
+            ..Default::default()
+        };
+        let reproject = |record: &Record, run: &Run| {
+            Run::decode(
+                project(record, Some(&run.encode_to_vec()))
+                    .run_data()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+
+        // An out-of-memory kill that also took down other runs.
+        let mut shared_kill = make_record("run.lease_expired", 3_000_000_000, "{}");
+        shared_kill.metadata.insert(
+            run_state_machine::WORKER_TERMINATION_REASON_META.to_string(),
+            "OOMKilled".to_string(),
+        );
+        shared_kill.metadata.insert(
+            run_state_machine::RUN_ALONE_META.to_string(),
+            "true".to_string(),
+        );
+        let after_kill = reproject(&shared_kill, &started(0));
+        assert_eq!(after_kill.status, "queued");
+        assert!(run_state_machine::must_run_alone(&after_kill.metadata));
+        assert_eq!(queued_at(&after_kill).as_deref(), Some("3000"));
+
+        // A later lease loss that asks for nothing keeps the run alone and
+        // restarts its wait for an idle worker.
+        let mut next = after_kill.clone();
+        next.status = "started".into();
+        next.lease_id = "lease-1".into();
+        next.lease_worker_id = "worker-1".into();
+        let timeout = make_record("run.lease_expired", 9_000_000_000, "{}");
+        let after_timeout = reproject(&timeout, &next);
+        assert_eq!(queued_at(&after_timeout).as_deref(), Some("9000"));
+
+        // An authorized retry after a failure keeps it too; the caller's
+        // copy of the keys is ignored.
+        let mut delayed = after_timeout.clone();
+        delayed.status = "retry_delayed".to_string();
+        let mut retry = make_record("run.queued", 12_000_000_000, "{}");
+        for (key, value) in [
+            ("attempt", "3"),
+            ("max_attempts", "5"),
+            (
+                run_state_machine::RETRY_SOURCE_META,
+                run_state_machine::RETRY_SOURCE_RUN_FAILED,
+            ),
+            (run_state_machine::RUN_ALONE_QUEUED_AT_MS_META, "1"),
+        ] {
+            retry.metadata.insert(key.to_string(), value.to_string());
+        }
+        let retried = reproject(&retry, &delayed);
+        assert_eq!(retried.status, "queued");
+        assert_eq!(queued_at(&retried).as_deref(), Some("12000"));
+
+        // A worker's failure record can't clear it.
+        let mut failing = retried.clone();
+        failing.status = "started".into();
+        let mut failed = make_record(
+            "run.failed",
+            13_000_000_000,
+            r#"{"error_code":"VALUE_ERROR","error_message":"bad input"}"#,
+        );
+        failed.metadata.insert(
+            run_state_machine::RUN_ALONE_QUEUED_AT_MS_META.to_string(),
+            "forged".to_string(),
+        );
+        assert_eq!(
+            queued_at(&reproject(&failed, &failing)).as_deref(),
+            Some("12000")
+        );
+
+        // A plain kill, or a caller asking for it on a new run, isolates
+        // nothing.
+        let mut plain_kill = make_record("run.lease_expired", 3_000_000_000, "{}");
+        plain_kill.metadata.insert(
+            run_state_machine::WORKER_TERMINATION_REASON_META.to_string(),
+            "OOMKilled".to_string(),
+        );
+        assert!(!run_state_machine::must_run_alone(
+            &reproject(&plain_kill, &started(0)).metadata
+        ));
+        let mut submitted = make_record("run.queued", 1_000_000_000, "{}");
+        submitted.metadata.insert(
+            run_state_machine::RUN_ALONE_QUEUED_AT_MS_META.to_string(),
+            "1".to_string(),
+        );
+        let fresh = Run::decode(project(&submitted, None).run_data().unwrap()).unwrap();
+        assert!(!run_state_machine::must_run_alone(&fresh.metadata));
+    }
+
+    #[test]
     fn lease_expired_on_a_worker_disconnect_records_the_attempt() {
         // A push dispatch's worker dropped its stream on attempt 1 (0-based 0):
         // disconnect recovery names no container reason, so the attempt used
@@ -3547,6 +3872,65 @@ mod tests {
         )
         .unwrap();
         assert!(run_state_machine::lease_worker_terminations(&after_other.metadata).is_empty());
+    }
+
+    /// A lease the recovery fence revokes re-queues the run like any lease
+    /// loss but costs it no attempt: the worker did nothing wrong, the
+    /// journal lost the record of its lease. So a run allowed one attempt is
+    /// dispatched again rather than failed as exhausted.
+    #[test]
+    fn a_recovery_fence_revocation_re_queues_without_spending_an_attempt() {
+        let mut run = Run {
+            project_id: "t1".into(),
+            run_id: "r1".into(),
+            component_name: "my_func".into(),
+            status: "assigned".into(),
+            lease_id: "lease-1".into(),
+            lease_worker_id: "worker-1".into(),
+            lease_expires_at_ms: 100,
+            attempt: 0,
+            ..Default::default()
+        };
+        run.metadata
+            .insert("max_attempts".to_string(), "1".to_string());
+        let assigned_data = run.encode_to_vec();
+        let lease = engine_core::recovery_fence::UnreleasedLease {
+            project_id: "t1".into(),
+            run_id: "r1".into(),
+            lease: engine_core::activation_authority::RunLeaseEntry {
+                lease_id: "lease-1".into(),
+                attempt: 0,
+                worker_id: "worker-1".into(),
+                expires_at_ms: 100,
+                ..Default::default()
+            },
+        };
+        let mut revocation = engine_core::recovery_fence::revocation_records(&lease, &[], 3, 3_000)
+            .unwrap()
+            .pop()
+            .expect("the lease expiry");
+        assert!(engine_core::recovery_fence::is_fence_record(&revocation));
+        revocation.offset = Offset(30);
+
+        let result = project(&revocation, Some(&assigned_data));
+        let requeued = Run::decode(result.run_data().unwrap()).unwrap();
+        assert_eq!(requeued.status, "queued");
+        assert_eq!(requeued.attempt, 0, "the fence spends no attempt");
+        assert!(requeued.lease_id.is_empty());
+        assert!(
+            result.ops.iter().any(|op| matches!(
+                op,
+                StoreOp::PutPendingRun { component_name, .. } if component_name == "my_func"
+            )),
+            "the run is dispatched again; ops = {:?}",
+            result.ops
+        );
+
+        // An ordinary expiry of the same lease spends the one attempt.
+        let mut ordinary = make_record("run.lease_expired", 3_000_000_000, "{}");
+        ordinary.offset = Offset(30);
+        let result = project(&ordinary, Some(&assigned_data));
+        assert_eq!(Run::decode(result.run_data().unwrap()).unwrap().attempt, 1);
     }
 
     #[test]
@@ -5315,5 +5699,144 @@ mod tests {
             .unwrap();
         let run = Run::decode(put.as_slice()).unwrap();
         assert_eq!(run.trace_id, "explicit-trace");
+    }
+
+    /// Only time an attempt holds a lease counts toward the run time limit:
+    /// waiting for a worker, waiting on a timer and waiting to be reassigned
+    /// after an expiry add nothing. A lease counts up to its expiry, which a
+    /// renewal moves out, and no further, even when the expiry is recorded
+    /// late.
+    #[test]
+    fn held_ms_counts_only_leased_time() {
+        let ms = |ms: i64| ms * 1_000_000;
+        let assigned = |lease: &str, at_ms: i64| {
+            let mut record = make_record("run.assigned", ms(at_ms), "{}");
+            record
+                .metadata
+                .insert("lease_id".to_string(), lease.to_string());
+            record
+                .metadata
+                .insert("lease_worker_id".to_string(), "worker-1".to_string());
+            record.metadata.insert(
+                "lease_expires_at_ms".to_string(),
+                (at_ms + 120_000).to_string(),
+            );
+            record.metadata.insert(
+                run_state_machine::RUN_TIME_LIMIT_MS_META.to_string(),
+                "1800000".to_string(),
+            );
+            record
+        };
+        let renewed = |lease: &str, at_ms: i64, expires_at_ms: i64| {
+            let mut record = make_record(RUN_LEASE_RENEWED_EVENT, ms(at_ms), "{}");
+            engine_core::lease_fence::LeaseFence {
+                kind: LeaseFenceKind::LeaseRenewal,
+                lease_id: lease.to_string(),
+                worker_id: "worker-1".to_string(),
+                session_hash: String::new(),
+                attempt: 1,
+                received_at_ms: at_ms,
+                expiry_reason: None,
+            }
+            .stamp(&mut record);
+            record
+                .metadata
+                .insert("lease_expires_at_ms".to_string(), expires_at_ms.to_string());
+            record
+        };
+        let steps = [
+            // Queued for ten minutes before a worker took it.
+            (make_record("run.queued", 0, "{}"), 0),
+            (assigned("lease-1", 600_000), 0),
+            (make_record("run.started", ms(600_500), "{}"), 0),
+            // Held one minute, then waits four minutes on a timer.
+            (make_record("run.paused", ms(660_000), "{}"), 60_000),
+            (make_record("run.resumed", ms(900_000), "{}"), 60_000),
+            (assigned("lease-2", 900_100), 60_000),
+            // The worker dies. Its lease ran out at 1_020_100, but a
+            // failover delays the expiry's record by 80 seconds; only the
+            // lease's two minutes count.
+            (
+                make_record("run.lease_expired", ms(1_100_000), "{}"),
+                180_000,
+            ),
+            (assigned("lease-3", 1_200_000), 180_000),
+            // A renewal moves the lease's expiry out past the completion,
+            // so all 200 seconds count.
+            (renewed("lease-3", 1_300_000, 1_500_000), 180_000),
+            (
+                make_record("run.completed", ms(1_400_000), r#"{"output":1}"#),
+                380_000,
+            ),
+        ];
+        let mut data: Option<Vec<u8>> = None;
+        for (record, held_ms) in steps {
+            let result = project(&record, data.as_deref());
+            data = Some(result.run_data().expect("run updated").to_vec());
+            let run = Run::decode(data.as_deref().unwrap()).unwrap();
+            assert_eq!(run.held_ms, held_ms, "after {}", record.event_type);
+        }
+        let run = Run::decode(data.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            run.metadata
+                .get(run_state_machine::RUN_TIME_LIMIT_MS_META)
+                .map(String::as_str),
+            Some("1800000"),
+            "the limit pull dispatch stamped stays on the run"
+        );
+    }
+
+    /// The supervisor's terminalizing record ends the lease, so the time up
+    /// to it counts.
+    #[test]
+    fn paused_instance_run_at_its_limit_stays_in_the_supervisors_scan() {
+        use engine_core::instance_placement::{instance_run_id, InstanceIdentity};
+        let identity = InstanceIdentity::new("t1", "env-1", "support", "u_1", 1).unwrap();
+        let instance_run = instance_run_id(&identity, 0, 0, 1).unwrap();
+        let keeps_obligation = |run_id: &str, paused_at_ms: i64| {
+            let mut existing =
+                Run::decode(run_with_active_lease("started", "worker-1", 999_999).as_slice())
+                    .unwrap();
+            existing.run_id = run_id.to_string();
+            existing.metadata.insert(
+                run_state_machine::RUN_TIME_LIMIT_MS_META.to_string(),
+                "60000".to_string(),
+            );
+            let mut paused = make_record("run.paused", paused_at_ms * 1_000_000, "{}");
+            paused.run_id = run_id.to_string();
+            let result = project(&paused, Some(&existing.encode_to_vec()));
+            assert_eq!(
+                Run::decode(result.run_data().unwrap()).unwrap().status,
+                "paused"
+            );
+            result
+                .ops
+                .iter()
+                .any(|op| matches!(op, StoreOp::PutTerminalObligation { .. }))
+        };
+        // The lease was created at 1 s: pausing at 61 s uses the full minute.
+        assert!(keeps_obligation(&instance_run, 61_000));
+        assert!(!keeps_obligation(&instance_run, 30_000));
+        // A plain run's key came from a caller and keeps nothing indexed.
+        assert!(!keeps_obligation("r1", 61_000));
+    }
+
+    #[test]
+    fn terminalizing_ends_the_lease_and_counts_its_time() {
+        let started = run_with_active_lease("started", "worker-1", 999_999);
+        let mut terminalizing = make_record("run.terminalizing", 61_000_000_000, "{}");
+        terminalizing.metadata.insert(
+            run_state_machine::TERMINAL_OBLIGATION_OFFSET_META.to_string(),
+            "0".to_string(),
+        );
+        let mut existing = Run::decode(started.as_slice()).unwrap();
+        existing.metadata.insert(
+            run_state_machine::TERMINAL_OBLIGATION_OFFSET_META.to_string(),
+            "0".to_string(),
+        );
+        let result = project(&terminalizing, Some(&existing.encode_to_vec()));
+        let run = Run::decode(result.run_data().unwrap()).unwrap();
+        assert_eq!(run.status, "terminalizing");
+        assert_eq!(run.held_ms, 60_000);
     }
 }

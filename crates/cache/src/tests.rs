@@ -386,6 +386,27 @@ fn get_by_run_id_from_offset() {
 }
 
 #[test]
+fn get_by_run_id_from_offset_finds_the_suffix_of_records_put_out_of_order() {
+    let cache = RecordCache::new(CacheConfig::default());
+    for offset in [5, 1, 3] {
+        cache.put(Arc::new(test_record_with_offset("t1", "r1", "e", offset)));
+    }
+    let offsets = |from: u64| -> Vec<u64> {
+        cache
+            .get_by_run_id_from_offset("t1", "r1", Offset(from))
+            .unwrap()
+            .iter()
+            .map(|record| record.offset.0)
+            .collect()
+    };
+    assert_eq!(offsets(0), vec![1, 3, 5]);
+    assert_eq!(offsets(2), vec![3, 5]);
+    assert_eq!(offsets(3), vec![3, 5]);
+    assert_eq!(offsets(5), vec![5]);
+    assert!(offsets(6).is_empty());
+}
+
+#[test]
 fn put_dedupes_same_record_replayed_from_tail() {
     let cache = RecordCache::new(CacheConfig::default());
     let record = test_record_with_offset("t1", "r1", "run.started", 42);

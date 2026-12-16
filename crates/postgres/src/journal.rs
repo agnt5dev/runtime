@@ -465,7 +465,16 @@ impl PostgresJournal {
             },
             mode,
         )? {
-            AuthorityDecision::Activation { state, obligation } => {
+            AuthorityDecision::Activation {
+                state,
+                obligation,
+                lease,
+            } => {
+                if let Some(lease) = &lease {
+                    self.store_run_lease(transaction, partition, project_id, run_id, lease)
+                        .await?;
+                }
+
                 sqlx::query(
                     r#"
                     INSERT INTO agnt5_runtime.activation_authority_heads
@@ -791,6 +800,16 @@ impl PostgresJournal {
 
 #[async_trait]
 impl Segment for PostgresJournal {
+    async fn append_batch_with_durability(
+        &self,
+        records: &[engine_core::types::Record],
+        _durability: Option<engine_core::journal_durability::JournalDurability>,
+    ) -> engine_core::error::EngineResult<engine_core::traits::AppendOutcome> {
+        // Only the replicated journal acts on the level; this one
+        // writes as it always does.
+        self.append_batch_with_outcome(records).await
+    }
+
     async fn append_batch(&self, records: &[Record]) -> EngineResult<Vec<Offset>> {
         Ok(self.append_batch_with_outcome(records).await?.offsets)
     }

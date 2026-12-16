@@ -11,17 +11,20 @@ use engine_core::journal_contract::{
     META_PULL_COMPLETION_LIFECYCLE, META_PULL_COMPLETION_LIFECYCLE_INDEX,
 };
 use engine_core::lease_fence::{
-    strip_reserved_fence_metadata, LeaseFence, LeaseFenceKind, RUN_LEASE_RENEWED_EVENT,
-    RUN_META_DISPATCH_GENERATION, RUN_META_GRANT_ID, RUN_META_GRANT_REQUEST_FINGERPRINT,
-    RUN_META_LEASE_ATTEMPT, RUN_META_LEASE_SESSION_HASH,
+    strip_reserved_fence_metadata, LeaseFence, LeaseFenceKind, LeaseSessionOrder,
+    RUN_LEASE_RENEWED_EVENT, RUN_META_DISPATCH_GENERATION, RUN_META_GRANT_ID,
+    RUN_META_GRANT_REQUEST_FINGERPRINT, RUN_META_LEASE_ATTEMPT, RUN_META_LEASE_SESSION_HASH,
+    RUN_META_LEASE_SESSION_ORDER,
 };
 use engine_core::pull_dispatch::{
-    PollFailure, PollFailureKind, PollOutcome, PollRejection, PullDispatch, VerifiedPoll,
+    LeaseRevocation, PollFailure, PollFailureKind, PollOutcome, PollRejection, PullDispatch,
+    VerifiedPoll,
 };
 use engine_core::storage_contract::{PendingRunCursor, PendingWorkStore, RunQueryStore};
 use engine_core::traits::Segment;
 use engine_core::types::{Offset, Record, MAX_JOURNAL_RECORD_BYTES};
 use engine_core::workload_identity::ExternalWorkerIdentity;
+use engine_processor::run_state_machine::RUN_TIME_LIMIT_MS_META;
 use engine_proto::{
     ComponentRouteSpec, ComponentType, JobAssignment, ReportWorkerCapacityRequest, Run,
 };
@@ -42,6 +45,17 @@ use super::{
 use async_trait::async_trait;
 
 /// Upper bounds for lifecycle records carried inside one `CompleteJob`.
+/// How long a worker stays reserved for the run that must run alone it just
+/// took through a poll: long enough for this node to project the lease,
+/// after which the lease itself keeps other such runs away.
+const RUN_ALONE_WORKER_CLAIM_TTL: Duration = Duration::from_secs(5);
+
+/// Claim-registry key reserving a worker for one run that must run alone.
+/// Run claims are keyed by run ID, which never has this shape.
+fn run_alone_worker_claim_key(project_id: &str, worker_id: &str) -> String {
+    format!("run-alone-worker/{project_id}/{worker_id}")
+}
+
 pub(super) const MAX_COMPLETION_LIFECYCLE_RECORDS: usize = 32;
 pub(super) const MAX_COMPLETION_LIFECYCLE_BYTES: usize = 256 * 1024;
 /// A worker clock may run ahead of the runtime's; beyond this the record is
@@ -115,6 +129,11 @@ impl<S: Segment> PullDispatch for ServicePullDispatch<'_, S> {
                 PollFailure::new(poll_failure_kind(status.code()), status.message()),
             )),
         }
+    }
+
+    fn take_revoked(&self, project_id: &str, worker_id: &str) -> Vec<LeaseRevocation> {
+        let _ = (project_id, worker_id);
+        Vec::new()
     }
 
     fn has_ready_supply(&self, demand_keys: &BTreeSet<DemandKey>) -> Option<bool> {
@@ -404,6 +423,10 @@ fn pull_dispatch_generation(run: &Run) -> String {
         .into_string()
 }
 
+/// The running time an instance run gets when nothing sets another: 30
+/// minutes held by workers, not counting time spent waiting.
+pub const DEFAULT_RUN_TIME_LIMIT_MS: i64 = 30 * 60 * 1_000;
+
 pub(super) struct PullAssignmentIdentity {
     pub(super) lease_id: String,
     pub(super) grant_id: String,
@@ -482,6 +505,17 @@ impl<S: Segment> EngineServiceImpl<S> {
             RUN_META_LEASE_SESSION_HASH.to_string(),
             session_hash.clone(),
         );
+        // Lets a newer session of this worker, registered after its token
+        // expires, be told from an older one when it acts on this lease.
+        metadata.insert(
+            RUN_META_LEASE_SESSION_ORDER.to_string(),
+            LeaseSessionOrder {
+                issued_at_ms: session.issued_at_ms,
+                routing_id: session.routing_id.clone(),
+                session_hash: session_hash.clone(),
+            }
+            .encode(),
+        );
         metadata.insert(RUN_META_LEASE_ATTEMPT.to_string(), run.attempt.to_string());
         metadata.insert(
             RUN_META_DISPATCH_GENERATION.to_string(),
@@ -506,11 +540,34 @@ impl<S: Segment> EngineServiceImpl<S> {
         if run.priority != 0 {
             metadata.insert("priority".to_string(), run.priority.to_string());
         }
-        if let Ok(demand_key) = DemandKey::from_run(run) {
-            if let Some(route) = self.worker_session_component_route(session, &demand_key) {
-                if let Some(max_attempts) = route.config.get("max_attempts") {
-                    metadata.insert("max_attempts".to_string(), max_attempts.clone());
-                }
+        let route = DemandKey::from_run(run)
+            .ok()
+            .and_then(|demand_key| self.worker_session_component_route(session, &demand_key));
+        if let Some(max_attempts) = route
+            .as_ref()
+            .and_then(|route| route.config.get("max_attempts"))
+        {
+            metadata.insert("max_attempts".to_string(), max_attempts.clone());
+        }
+        // Every assignment restates the limit, so a start, a resume and a
+        // retry each pick up the value in force when they are dispatched.
+        // The cost cap likewise, but only where the runtime can price a call:
+        // a cap nothing can reserve against would refuse every model call.
+        if engine_core::instance_placement::is_instance_run_id(&run.run_id) {
+            metadata.insert(
+                RUN_TIME_LIMIT_MS_META.to_string(),
+                DEFAULT_RUN_TIME_LIMIT_MS.to_string(),
+            );
+            if self.model_prices.is_some() {
+                // The cap computed for the agent when its worker registered,
+                // else the $1 floor.
+                let cap = engine_core::run_spend::route_run_cap(
+                    route.as_ref().map(|route| &route.config),
+                );
+                metadata.insert(
+                    engine_core::run_spend::RUN_COST_CAP_MICROS_META.to_string(),
+                    cap.to_string(),
+                );
             }
         }
 
@@ -952,6 +1009,10 @@ impl<S: Segment> EngineServiceImpl<S> {
         let component_type =
             component_type_from_run_label(&run.component_type).unwrap_or(ComponentType::Function);
         let mut metadata = run.metadata.clone();
+        // Why earlier attempts lost their lease and where this one may run
+        // are the runtime's own record. The worker has no use for them, and a
+        // worker that never sees them can't echo them back.
+        engine_processor::run_state_machine::strip_runtime_lease_loss_metadata(&mut metadata);
         if let Some(component_route) = component_route {
             for key in [
                 "max_attempts",
@@ -1476,10 +1537,62 @@ impl<S: Segment> EngineServiceImpl<S> {
                 );
                 continue;
             }
+            match self
+                .worker_busy_for_run_alone(&run, &session.worker_id, &[], &[], now_ms())
+                .await
+            {
+                Ok(false) => {}
+                Ok(true) => {
+                    tracing::debug!(
+                        run_id = %run.run_id,
+                        project_id = %session.project_id,
+                        worker_id = %session.worker_id,
+                        "PollJob: skipping run that must run alone on a busy worker"
+                    );
+                    continue;
+                }
+                // Running alone protects other runs from this one; a lease
+                // index that can't be read must not keep it from running.
+                Err(error) => tracing::warn!(
+                    run_id = %run.run_id,
+                    project_id = %session.project_id,
+                    worker_id = %session.worker_id,
+                    error = %error,
+                    "PollJob: could not check the worker for a run that must run alone; claiming"
+                ),
+            }
+            // The check above reads leases this node has projected, and two
+            // polls for one worker can both pass it before either lease
+            // shows. A worker takes one run that must run alone at a time, so
+            // such a run also reserves its worker here until its lease is
+            // projected. The reservation is this process's own: polls for the
+            // worker that reach another node aren't held back by it.
+            let must_run_alone = engine_processor::run_state_machine::must_run_alone(&run.metadata);
+            if must_run_alone
+                && !self.claim_registry.try_claim_replacing_expired(
+                    &run_alone_worker_claim_key(&session.project_id, &session.worker_id),
+                    &session.worker_id,
+                    RUN_ALONE_WORKER_CLAIM_TTL,
+                )
+            {
+                tracing::debug!(
+                    run_id = %run.run_id,
+                    project_id = %session.project_id,
+                    worker_id = %session.worker_id,
+                    "PollJob: worker is taking another run that must run alone"
+                );
+                continue;
+            }
             if !self
                 .claim_registry
                 .try_claim(&run.run_id, &session.worker_id, claim_timeout)
             {
+                if must_run_alone {
+                    self.claim_registry.release(&run_alone_worker_claim_key(
+                        &session.project_id,
+                        &session.worker_id,
+                    ));
+                }
                 continue;
             }
 
@@ -1696,19 +1809,243 @@ impl<S: Segment> EngineServiceImpl<S> {
             .max_by_key(|record| record.offset.0))
     }
 
+    /// Whether `session_id` may act for the pull lease `run` currently
+    /// holds. Every pull lease check on an active run goes through here:
+    /// lifecycle appends, durable activations and entity-state writes.
+    pub(super) async fn pull_session_holds_lease(
+        &self,
+        run: &Run,
+        worker_id: &str,
+        session_id: &str,
+    ) -> bool {
+        !matches!(
+            self.pull_session_authority(&GrantedPullSession::from_run(run), worker_id, session_id)
+                .await,
+            PullSessionAuthority::Refused(_)
+        )
+    }
+
+    /// Decide whether `session_id`, presented for `worker_id`, may act for a
+    /// pull lease granted as `granted`.
+    ///
+    /// The session the lease was granted to always may. So may a strictly
+    /// newer session of the same worker: a worker's session token expires
+    /// after an hour, and the worker then registers a new session while some
+    /// of its jobs still run and carries on with them under the session it
+    /// holds now. The session registry already lets a worker's newer session
+    /// replace the older one, so the newer one inherits the worker's leases.
+    ///
+    /// The lease id is not proof of possession (a run's lease id is readable),
+    /// so the newer session must also be one this runtime would route the
+    /// worker to: signed for the lease's project and deployment, not revoked,
+    /// and the newest session this node knows for the worker. An older
+    /// session, another worker, and a lease granted without a session order
+    /// keep the exact-session rule.
+    pub(super) async fn pull_session_authority(
+        &self,
+        granted: &GrantedPullSession,
+        worker_id: &str,
+        session_id: &str,
+    ) -> PullSessionAuthority {
+        if granted.session_hash.is_empty() {
+            return PullSessionAuthority::Refused("no_session_hash");
+        }
+        if super::pull_workers::worker_session_hash(session_id) == granted.session_hash {
+            return PullSessionAuthority::Granted;
+        }
+        let verdict = self
+            .newer_session_verdict(granted, worker_id, session_id)
+            .await;
+        if let Some(metrics) = &self.metrics {
+            let outcome = match verdict {
+                PullSessionAuthority::NewerSession => "accepted_newer_session",
+                _ => "refused",
+            };
+            let reason = match verdict {
+                PullSessionAuthority::Refused(reason) => reason,
+                _ => "",
+            };
+            metrics.pull_session_lease_checks.add(
+                1,
+                &[
+                    opentelemetry::KeyValue::new("outcome", outcome),
+                    opentelemetry::KeyValue::new("reason", reason),
+                ],
+            );
+        }
+        if matches!(verdict, PullSessionAuthority::NewerSession) {
+            tracing::debug!(
+                project_id = %granted.project_id,
+                worker_id = %worker_id,
+                "worker's newer session accepted for a lease granted to its older session"
+            );
+        }
+        verdict
+    }
+
+    async fn newer_session_verdict(
+        &self,
+        granted: &GrantedPullSession,
+        worker_id: &str,
+        session_id: &str,
+    ) -> PullSessionAuthority {
+        use PullSessionAuthority::Refused;
+        let Some(order) = granted.order.as_ref() else {
+            return Refused("no_session_order");
+        };
+        if worker_id.is_empty() || worker_id != granted.worker_id {
+            return Refused("other_worker");
+        }
+        let Some(session) = self.worker_sessions.get_current(worker_id, session_id) else {
+            return Refused("session_inactive");
+        };
+        if session.worker_id != granted.worker_id
+            || session.project_id != granted.project_id
+            || session.deployment_id != granted.deployment_id
+        {
+            return Refused("other_deployment");
+        }
+        if !order.is_older_than(session.issued_at_ms, &session.routing_id) {
+            return Refused("older_session");
+        }
+        if !self.worker_sessions.is_newest_known(&session) {
+            return Refused("superseded_session");
+        }
+        // A session registered on another node must be the one the worker's
+        // gossip route names, as CompleteJob already requires. Right after a
+        // rotation the route may still name the older session; that wait is
+        // bounded and ends as soon as the route catches up.
+        if !self.worker_session_route_settles(&session).await {
+            return Refused("route_moved");
+        }
+        PullSessionAuthority::NewerSession
+    }
+
+    /// The session hash a pull lease fence carries for a completion or
+    /// renewal presented under `session_id` for `lease_id` and `attempt`.
+    ///
+    /// A newer session of the lease's worker vouches for the session the
+    /// lease was granted to, so the segment's fence, which compares exact
+    /// hashes, decides the lease, attempt and release as for any other
+    /// completion. Anything else carries its own hash and is decided, and
+    /// refused, by the segment as before.
+    ///
+    /// The grant is read from the committed `run.assigned` for that lease and
+    /// attempt, not the projection: once a completion applies, the projection
+    /// clears the lease, and a retried completion whose reply was lost must
+    /// stamp the same fence as the one accepted, or the journal sees a
+    /// different record and refuses it.
+    pub(super) async fn pull_lease_fence_session_hash(
+        &self,
+        run: &Run,
+        worker_id: &str,
+        lease_id: &str,
+        attempt: u32,
+        session_id: &str,
+    ) -> Result<String, Status> {
+        let own_hash = super::pull_workers::worker_session_hash(session_id);
+        let projected_grant = !run.lease_id.is_empty()
+            && run.lease_id == lease_id
+            && run.attempt == attempt
+            && run
+                .metadata
+                .get(RUN_META_LEASE_SESSION_HASH)
+                .is_some_and(|hash| hash == &own_hash);
+        if projected_grant {
+            return Ok(own_hash);
+        }
+        // A completion under the granted session needed no read before, so a
+        // failed read must not fail it now: the session's own hash is what it
+        // would have stamped anyway, and the segment still decides.
+        let assignment = match self
+            .committed_lease_assignment(run, lease_id, attempt)
+            .await
+        {
+            Ok(Some(assignment)) => assignment,
+            Ok(None) => return Ok(own_hash),
+            Err(status) => {
+                tracing::warn!(
+                    project_id = %run.project_id,
+                    run_id = %run.run_id,
+                    error = %status,
+                    "could not read the lease grant; fencing with the presenting session"
+                );
+                return Ok(own_hash);
+            }
+        };
+        let granted = GrantedPullSession::from_assignment(&assignment, run);
+        Ok(
+            match self
+                .pull_session_authority(&granted, worker_id, session_id)
+                .await
+            {
+                PullSessionAuthority::NewerSession => granted.session_hash,
+                _ => own_hash,
+            },
+        )
+    }
+
+    /// The committed `run.assigned` that granted `lease_id` for `attempt`.
+    async fn committed_lease_assignment(
+        &self,
+        run: &Run,
+        lease_id: &str,
+        attempt: u32,
+    ) -> Result<Option<Record>, Status> {
+        let attempt = attempt.to_string();
+        let grants_lease = |record: &Record| {
+            record.project_id == run.project_id
+                && record.run_id == run.run_id
+                && record.event_type == "run.assigned"
+                && record.metadata.get("lease_id").map(String::as_str) == Some(lease_id)
+                && record.metadata.get(RUN_META_LEASE_ATTEMPT) == Some(&attempt)
+        };
+        if let Some(records) = self.cache.get_by_run_id(&run.project_id, &run.run_id) {
+            if let Some(record) = records
+                .into_iter()
+                .rev()
+                .find(|record| grants_lease(record))
+            {
+                return Ok(Some((*record).clone()));
+            }
+        }
+        let records = if let Some(backend) = self.completion_append_backend() {
+            backend
+                .read_by_run_id(
+                    &run.project_id,
+                    &run.run_id,
+                    Offset::ZERO,
+                    Some(vec!["run.assigned".to_string()]),
+                )
+                .await
+                .map_err(Status::from)?
+        } else if let Some(store) = self.store.as_ref() {
+            RunQueryStore::load_run_events(store.as_ref(), &run.project_id, &run.run_id, 0)
+                .await
+                .map_err(engine_err_to_status)?
+        } else {
+            Vec::new()
+        };
+        Ok(records
+            .into_iter()
+            .filter(grants_lease)
+            .max_by_key(|record| record.offset.0))
+    }
+
     /// Build the lease-fenced terminal record for a pull completion.
     ///
     /// The segment decides the fence against the lease entry it folded from
     /// the journal, in log order, inside the append. Nothing here consults
     /// the projection for lease state; it only checks that the request
-    /// addresses the run it claims to.
+    /// addresses the run it claims to. `fence_session_hash` comes from
+    /// [`Self::pull_lease_fence_session_hash`].
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fenced_completion_record(
         &self,
         mut desired: Record,
         run: &Run,
         worker_id: &str,
-        worker_session_id: &str,
+        fence_session_hash: &str,
         lease_id: &str,
         attempt: u32,
         received_at_ms: i64,
@@ -1734,7 +2071,7 @@ impl<S: Segment> EngineServiceImpl<S> {
             kind: LeaseFenceKind::PullCompletion,
             lease_id: lease_id.to_string(),
             worker_id: worker_id.to_string(),
-            session_hash: super::pull_workers::worker_session_hash(worker_session_id),
+            session_hash: fence_session_hash.to_string(),
             attempt,
             received_at_ms,
             expiry_reason: None,
@@ -1825,5 +2162,62 @@ impl<S: Segment> EngineServiceImpl<S> {
         .stamp(&mut record);
         self.append_completion_batch(vec![record]).await?;
         Ok(renewed_expires_at_ms)
+    }
+}
+
+/// Whether a pull session may act for a lease, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PullSessionAuthority {
+    /// The session the lease was granted to.
+    Granted,
+    /// A strictly newer session of the lease's worker.
+    NewerSession,
+    /// Neither; the reason labels the refusal.
+    Refused(&'static str),
+}
+
+/// What a pull lease grant says about the session it was granted to.
+pub(super) struct GrantedPullSession {
+    pub(super) project_id: String,
+    pub(super) deployment_id: String,
+    pub(super) worker_id: String,
+    pub(super) session_hash: String,
+    pub(super) order: Option<LeaseSessionOrder>,
+}
+
+impl GrantedPullSession {
+    /// The grant the run projection holds for its current lease.
+    pub(super) fn from_run(run: &Run) -> Self {
+        Self {
+            project_id: run.project_id.clone(),
+            deployment_id: run.deployment_id.clone(),
+            worker_id: run.lease_worker_id.clone(),
+            session_hash: run
+                .metadata
+                .get(RUN_META_LEASE_SESSION_HASH)
+                .cloned()
+                .unwrap_or_default(),
+            order: LeaseSessionOrder::from_lease_metadata(&run.metadata),
+        }
+    }
+
+    /// The grant a committed `run.assigned` records. A run's deployment does
+    /// not change between its leases.
+    pub(super) fn from_assignment(assignment: &Record, run: &Run) -> Self {
+        Self {
+            project_id: assignment.project_id.clone(),
+            deployment_id: run.deployment_id.clone(),
+            worker_id: assignment
+                .metadata
+                .get("lease_worker_id")
+                .cloned()
+                .unwrap_or_default(),
+            session_hash: assignment
+                .metadata
+                .get(RUN_META_LEASE_SESSION_HASH)
+                .cloned()
+                .unwrap_or_default(),
+            order: LeaseSessionOrder::from_lease_metadata(&assignment.metadata),
+        }
     }
 }

@@ -1,4 +1,5 @@
 pub mod in_process_engine;
+pub mod instance_wait;
 pub mod telemetry;
 
 use std::collections::BTreeSet;
@@ -215,10 +216,20 @@ fn run_uses_pull_lease(run: &Run) -> bool {
     }
 }
 
+mod instance_crons;
+pub use instance_crons::InstanceCronsConfig;
+mod instance_send;
+mod instance_state;
+mod instance_timers;
+pub use instance_send::InstanceSendConfig;
+pub use instance_timers::InstanceTimerKeysConfig;
 mod poll_jobs;
+pub use poll_jobs::DEFAULT_RUN_TIME_LIMIT_MS;
 mod pull_workers;
 mod queue_metrics;
+mod run_alone;
 pub mod run_lease_authority;
+mod run_spend;
 use self::poll_jobs::LeaseRenewalMode;
 use self::poll_jobs::ServicePullDispatch;
 use self::pull_workers::{
@@ -227,6 +238,24 @@ use self::pull_workers::{
 };
 
 const PER_RUN_TAIL_SEGMENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How long a lease action under a session registered on another node waits
+/// for the worker's gossip route to catch up. Gossip publishes on a ~250 ms
+/// tick; this covers a few missed ticks.
+const WORKER_SESSION_ROUTE_CATCH_UP: Duration = Duration::from_millis(1_500);
+const WORKER_SESSION_ROUTE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Where a worker's gossip route stands relative to one of its sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Without gossip, only `MovedOn` is ever reported.
+#[allow(dead_code)]
+enum WorkerSessionRoute {
+    /// The route names this session, alive, for its deployment.
+    Current,
+    /// The route names an older session of the worker, or nothing yet.
+    Behind,
+    /// The route names a newer session, or this one as no longer routable.
+    MovedOn,
+}
 // Each retry means another step settled, and a run has few steps open at once.
 const SUSPENSION_APPEND_ATTEMPTS: usize = 16;
 const ACTIVATION_VISIBILITY_RETRY_ATTEMPTS: usize = 40;
@@ -267,6 +296,141 @@ impl<T> EngineServiceStore for T where
 enum AppendBatchResponseSlot {
     Existing(Offset),
     AppendedIndex(usize),
+}
+
+/// Why a status read can't bound the run's unapplied records. The engine
+/// then leaves `unapplied_included` false and the caller reads the run's
+/// whole history, as before the bounded read existed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnappliedFallback {
+    /// The store keeps no applied offset, as for a legacy projection.
+    NoProgress,
+    /// Reading the applied offset or the sealed-segment frontier failed.
+    ProgressUnreadable,
+    /// The applied offset names another partition or topology.
+    ProgressMismatch,
+    /// Sealed segments hold records past the applied offset, and the history
+    /// read would fetch them from there while the cache may not hold them.
+    SealedPastApplied,
+    /// The projection kept applying records while the run was read.
+    ProjectionMoving,
+    /// A cached record of the run sits on another partition.
+    CacheMismatch,
+}
+
+impl UnappliedFallback {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NoProgress => "no_progress",
+            Self::ProgressUnreadable => "progress_unreadable",
+            Self::ProgressMismatch => "progress_mismatch",
+            Self::SealedPastApplied => "sealed_past_applied",
+            Self::ProjectionMoving => "projection_moving",
+            Self::CacheMismatch => "cache_mismatch",
+        }
+    }
+}
+
+/// How many times a status read rereads the run when the projection applies
+/// a record mid-read. A busy partition moves often, but two point reads
+/// rarely straddle a commit twice running.
+const UNAPPLIED_READ_ATTEMPTS: usize = 3;
+
+/// The offset of the last record the projection applied on the run's
+/// partition.
+async fn projection_applied_offset(
+    store: &dyn EngineServiceStore,
+    run_id: &str,
+    partition_count: usize,
+) -> Result<Offset, UnappliedFallback> {
+    let partition = partition_for_run(run_id, partition_count);
+    let key = engine_core::storage_assessment::projection_applied_key(partition as u32);
+    match store.load_projection_checkpoint(&key).await {
+        Ok(Some(applied)) => {
+            // A value for another partition would bound the wrong records.
+            match decode_offset_for_partition_count(applied, partition_count) {
+                Ok((encoded, _)) if encoded == partition => Ok(applied),
+                _ => Err(UnappliedFallback::ProgressMismatch),
+            }
+        }
+        Ok(None) => Err(UnappliedFallback::NoProgress),
+        Err(error) => {
+            tracing::warn!(%error, run_id, "projection progress unreadable; reading run history");
+            Err(UnappliedFallback::ProgressUnreadable)
+        }
+    }
+}
+
+/// Fails when the run partition's sealed segments reach past `applied`.
+///
+/// Segments are sealed from the journal, not from the projection, so after
+/// a restart or a long projection stall a sealed segment can hold records
+/// the projection hasn't applied and the empty cache doesn't. The history
+/// read fetches those from the segment; only it can show them.
+async fn sealed_segments_within(
+    store: &dyn EngineServiceStore,
+    run_id: &str,
+    applied: Offset,
+    partition_count: usize,
+) -> Result<(), UnappliedFallback> {
+    let partition = partition_for_run(run_id, partition_count);
+    let key = engine_core::storage_assessment::run_index_key(partition as u32);
+    match store.load_projection_checkpoint(&key).await {
+        // The frontier is exclusive and partition-local.
+        Ok(Some(frontier)) => {
+            let (_, applied_local) = engine_core::partition_offset::decode_offset(applied);
+            if frontier.0 > applied_local.saturating_add(1) {
+                Err(UnappliedFallback::SealedPastApplied)
+            } else {
+                Ok(())
+            }
+        }
+        // Nothing sealed for this partition, or no cold tier at all.
+        Ok(None) => Ok(()),
+        Err(error) => {
+            tracing::warn!(%error, run_id, "sealed segment frontier unreadable; reading run history");
+            Err(UnappliedFallback::ProgressUnreadable)
+        }
+    }
+}
+
+/// The run's records after `applied`, of `event_types`, for
+/// [`GetRunResponse::unapplied_records`].
+///
+/// The history read finds a record the projection hasn't applied in the
+/// record cache or, once sealed, in a segment; the caller has already ruled
+/// out the segment. So the cache is all this reads: the cost follows how far
+/// the projection lags, not how long the run is.
+fn unapplied_records_after(
+    cache: &RecordCache,
+    project_id: &str,
+    run_id: &str,
+    event_types: &std::collections::HashSet<&str>,
+    applied: Offset,
+    partition_count: usize,
+) -> Result<Vec<engine_proto::Record>, UnappliedFallback> {
+    let run_partition = partition_for_run(run_id, partition_count);
+    let from = Offset(
+        applied
+            .0
+            .checked_add(1)
+            .ok_or(UnappliedFallback::ProgressMismatch)?,
+    );
+    let cached = cache
+        .get_by_run_id_from_offset(project_id, run_id, from)
+        .unwrap_or_default();
+    let mut records = Vec::new();
+    for record in cached {
+        validate_public_run_offset(record.offset, run_partition, partition_count)
+            .map_err(|_| UnappliedFallback::CacheMismatch)?;
+        if engine_core::journal_contract::is_runtime_internal_event(&record)
+            || !event_types.contains(record.event_type.as_str())
+        {
+            continue;
+        }
+        records.push(record.to_proto());
+    }
+    Ok(records)
 }
 
 /// Validate that a hot-tier record already carries the public offset for the
@@ -399,6 +563,51 @@ fn is_terminal_run_status(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled")
 }
 
+/// Whether some of a run's events may be in the Storage V2 archive, given
+/// this replica's projected run.
+///
+/// Only a finished run is archived, and the projection writes its archive
+/// intent in the same batch as its final status. So while the projected run
+/// is unfinished, the archive holds none of its events and the hot tiers
+/// hold all this replica has applied. A run the projection lacks may have
+/// been pruned after archiving, and a status this code doesn't know may be
+/// final, so both still read the archive.
+#[allow(dead_code)]
+fn run_events_may_be_archived(projected_run: Option<&[u8]>) -> bool {
+    let Some(bytes) = projected_run else {
+        return true;
+    };
+    match <engine_proto::Run as prost::Message>::decode(bytes) {
+        Ok(run) => engine_processor::run_state_machine::RunStatus::from_str(&run.status)
+            .is_none_or(|status| status.is_terminal()),
+        Err(_) => true,
+    }
+}
+
+/// Whether a run the projection lacks is, by its hot-tier records, queued
+/// and not finished.
+///
+/// Right after a run is queued, the replica that owns it holds `run.queued`
+/// in its cache (appends write through) before its run row is projected.
+/// Such a run has nothing archived: only a finished run is. The hot tiers
+/// can only miss a prefix of a run's history (CF_EVENTS rows are never
+/// deleted, a replay of a cold-covered range skips them from the start, and
+/// the cache keeps a suffix), so a finished run that still shows
+/// `run.queued` also shows its final record. Any record that may end the
+/// run, a retried `run.failed` included, keeps the archive read.
+#[allow(dead_code)]
+fn unprojected_run_is_unfinished<'a>(hot_records: impl IntoIterator<Item = &'a Record>) -> bool {
+    let mut queued = false;
+    for record in hot_records {
+        match record.event_type.as_str() {
+            "run.queued" => queued = true,
+            "run.completed" | "run.failed" | "run.cancelled" | "run.archived" => return false,
+            _ => {}
+        }
+    }
+    queued
+}
+
 fn failure_event_is_terminal(record: &Record) -> bool {
     let attempt = record
         .metadata
@@ -520,6 +729,27 @@ fn validate_observed_batch(records: &[Record]) -> Result<(), Status> {
     Ok(())
 }
 
+/// Refuse a worker that serves a keyed agent of a kind the managed runtime
+/// serves, such as `per="user"` or `per="resource"`, on a runtime without
+/// agent instances.
+fn refuse_per_user_agents(components: &[engine_proto::ComponentInfo]) -> Result<(), Status> {
+    let keyed = components.iter().find_map(|component| {
+        engine_core::key_kind::KeyKind::from_per(component.metadata.get("per").map(String::as_str))
+            .ok()
+            .flatten()
+            .filter(|kind| kind.is_served())
+            .map(|kind| (component, kind))
+    });
+    match keyed {
+        Some((agent, kind)) => Err(Status::failed_precondition(format!(
+            "agent {} is declared per=\"{kind}\", which needs agent instances; this runtime \
+             doesn't support them",
+            agent.name
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn negotiate_worker_session_protocols(
     request: &RegisterWorkerSessionRequest,
     _profile: runtime_common::durability::DurabilityProfile,
@@ -552,7 +782,9 @@ fn negotiate_worker_session_protocols(
 }
 
 /// Caller-supplied metadata keys a pull completion may never carry: the
-/// runtime stamps every lease and fence field itself.
+/// runtime stamps every lease and fence field itself, and the run time limit,
+/// its cost cap and the reason a run ended are the runtime's to write, not the
+/// worker's.
 const COMPLETION_RESERVED_METADATA_KEYS: &[&str] = &[
     "worker_id",
     "lease_id",
@@ -561,8 +793,72 @@ const COMPLETION_RESERVED_METADATA_KEYS: &[&str] = &[
     "lease_expires_at_ms",
     "lease_attempt",
     "lease_session_hash",
+    engine_core::lease_fence::RUN_META_LEASE_SESSION_ORDER,
     engine_core::journal_contract::META_PULL_COMPLETION_BUNDLE_DIGEST,
+    engine_processor::run_state_machine::RUN_TIME_LIMIT_MS_META,
+    engine_processor::run_state_machine::TERMINAL_REASON_META,
+    engine_core::run_spend::RUN_COST_CAP_MICROS_META,
 ];
+
+/// Lets one log line per reason and project through each interval and counts
+/// the rest, so a burst of refused worker writes is visible without flooding
+/// the log, and one project's burst cannot hide another project's refusals.
+struct RefusalLogLimiter {
+    interval: Duration,
+    by_key: std::sync::Mutex<std::collections::HashMap<RefusalLogKey, (Instant, u64)>>,
+}
+
+/// A refusal reason and the project it was refused in.
+type RefusalLogKey = (&'static str, String);
+
+/// Past this many reason and project pairs, pairs quiet for a whole interval
+/// are forgotten, so the limiter's memory stays bounded.
+const REFUSAL_LOG_LIMITER_PRUNE_AT: usize = 4096;
+
+impl RefusalLogLimiter {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            by_key: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// `Some(suppressed)` when a line for `reason` in `project_id` may be
+    /// logged now, with the number of lines held back since the last one;
+    /// `None` to stay quiet.
+    fn admit(&self, reason: &'static str, project_id: &str, now: Instant) -> Option<u64> {
+        let mut by_key = self
+            .by_key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (reason, project_id.to_string());
+        match by_key.get_mut(&key) {
+            Some((last, suppressed)) if now.saturating_duration_since(*last) < self.interval => {
+                *suppressed += 1;
+                None
+            }
+            Some((last, suppressed)) => {
+                let held_back = *suppressed;
+                *last = now;
+                *suppressed = 0;
+                Some(held_back)
+            }
+            None => {
+                if by_key.len() >= REFUSAL_LOG_LIMITER_PRUNE_AT {
+                    let interval = self.interval;
+                    by_key.retain(|_, (last, _)| now.saturating_duration_since(*last) < interval);
+                }
+                by_key.insert(key, (now, 0));
+                Some(0)
+            }
+        }
+    }
+}
+
+fn worker_mutation_refusal_log() -> &'static RefusalLogLimiter {
+    static LIMITER: std::sync::OnceLock<RefusalLogLimiter> = std::sync::OnceLock::new();
+    LIMITER.get_or_init(|| RefusalLogLimiter::new(Duration::from_secs(1)))
+}
 
 fn is_worker_owned_mutation(event_type: &str) -> bool {
     if matches!(
@@ -588,6 +884,8 @@ fn is_worker_owned_mutation(event_type: &str) -> bool {
             | "timer.scheduled"
             | "timer.canceled"
             | "workflow.state.changed"
+            | engine_core::instance::INSTANCE_FOLLOWUP_REQUESTED_EVENT
+            | engine_core::instance::INSTANCE_MESSAGE_REQUESTED_EVENT
     ) || event_type.ends_with(".started")
         || event_type.ends_with(".completed")
         || event_type.ends_with(".failed")
@@ -723,6 +1021,19 @@ fn sanitize_ingress_fence(record: &mut Record, runtime_authored: bool) {
     }
 }
 
+fn is_tool_policy_owned(record: &Record) -> bool {
+    use engine_core::tool_policy::{
+        is_tool_policy_record, APPROVAL_WAITING_EVENT, POLICY_DECIDED_EVENT,
+    };
+    matches!(
+        record.event_type.as_str(),
+        POLICY_DECIDED_EVENT | APPROVAL_WAITING_EVENT
+    ) || (matches!(
+        record.event_type.as_str(),
+        "approval.requested" | "approval.answered" | "approval.resolved"
+    ) && is_tool_policy_record(record))
+}
+
 fn reject_external_internal_event(record: &Record, runtime_authored: bool) -> Result<(), Status> {
     if runtime_authored {
         return Ok(());
@@ -738,6 +1049,15 @@ fn reject_external_internal_event(record: &Record, runtime_authored: bool) -> Re
         record.event_type.as_str(),
         "run.completed" | "run.failed" | "run.cancelled"
     ) && record.metadata.contains_key("terminal_reservation_id");
+    // The tool policy's decisions, waits and requests are written only by the
+    // runtime; a worker writing one would ask for approvals the policy never
+    // decided.
+    if is_tool_policy_owned(record) {
+        return Err(Status::permission_denied(format!(
+            "{} of the tool policy is written only by the runtime",
+            record.event_type
+        )));
+    }
     // Activation records are appended only through the activation RPCs, which
     // fold them against the journal aggregate; a marked record on the public
     // append path is a forgery.
@@ -758,8 +1078,38 @@ fn reject_external_internal_event(record: &Record, runtime_authored: bool) -> Re
             | "run.archived"
             | "run.terminalizing"
             | engine_core::journal_contract::DISPATCH_RETRY_SCHEDULED_EVENT
+            | engine_core::instance::INSTANCE_TIMER_CANCEL_EVENT
+            | engine_core::instance_state::INSTANCE_STATE_CHANGE_EVENT
+            | engine_core::instance_state::INSTANCE_STATE_READS_EVENT
+            | engine_core::instance_cron::CRON_SET_EVENT
+            | engine_core::instance_cron::CRON_CANCEL_EVENT
+            | engine_core::instance_cron::CRON_HELD_EVENT
+            | engine_core::instance_dead_letters::DEAD_LETTER_RETRY_EVENT
+            | engine_core::instance_dead_letters::DEAD_LETTER_DISCARD_EVENT
+            | engine_core::instance_dead_letters::DEAD_LETTER_OPS_EXPIRED_EVENT
+            | engine_core::instance_messages::MESSAGES_SWEPT_EVENT
+            // Every node's archive index applies these to the project they
+            // name, so only the runtime's drain and compactor write them.
+            | "run.query_archived"
+            | "run.query_archive_compacted"
     ) || reserved_terminal_outcome
         || unfenced_lease_event
+        // A keyed instance timer is set only through SetInstanceTimer, which
+        // fixes its inbox, due time and id; a worker can't write one itself.
+        || record
+            .metadata
+            .contains_key(engine_core::instance::META_INSTANCE_TIMER_KEY)
+        // Nor may a worker's timer record take a keyed timer's key or id: the
+        // timer store is project-wide, so that would rewrite another
+        // instance's timer row.
+        || (record.event_type.starts_with("timer.")
+            && (record.metadata.get("timer_key").is_some_and(|key| {
+                key.starts_with(engine_core::instance::INSTANCE_TIMER_KEY_PREFIX)
+                    || key.starts_with(engine_core::instance_cron::CRON_TIMER_KEY_PREFIX)
+            }) || record.metadata.get("timer_id").is_some_and(|id| {
+                engine_core::instance::is_instance_timer_id(id)
+                    || engine_core::instance_cron::is_occurrence_timer_id(id)
+            })))
     {
         return Err(Status::invalid_argument(format!(
             "{} is runtime-internal and cannot be appended through the public API",
@@ -932,6 +1282,9 @@ pub struct EngineServiceImpl<S: Segment> {
     /// grace period so worker/node affinity cannot strand a run. Standalone/test
     /// composition leaves it unset and retains the single-node behavior.
     pull_assignment_gate: Option<PullAssignmentGate>,
+    /// The model prices a capped run's calls are reserved at. A runtime
+    /// without them stamps no cost cap on any run.
+    model_prices: Option<Arc<dyn engine_core::run_spend::ModelPrices>>,
     /// Whether pull workers may claim runs stamped with `stream_mode=full`.
     /// Defaults on so Studio/local `/stream` executions do not stall, but
     /// high-fidelity token/progress streaming still depends on
@@ -996,11 +1349,21 @@ pub struct EngineServiceImpl<S: Segment> {
     /// authenticated gateway. The standalone binary binds gRPC directly, so
     /// it must reject records and workers outside its configured scope.
     execution_scope: Option<ExecutionScope>,
+    /// Whether an instance run's pause releases its instance.
+    instance_wait_mode: crate::instance_wait::InstanceWaitMode,
     /// Whether the runtime-authored header from a peer node counts as proof
     /// that a request comes from the runtime. Only a runtime with peers needs
     /// it; anything that can reach the port and knows the signing key can
     /// compute the header.
     accept_peer_runtime_mark: bool,
+    /// Which projects' instance runs may set and cancel timers by key.
+    instance_timer_keys: InstanceTimerKeysConfig,
+    /// `AGNT5_INSTANCE_STATE_MODE`. A run stamped durable is served whatever
+    /// it says now; it gates unstamped runs and API calls.
+    instance_state_mode: engine_core::instance_state::InstanceStateMode,
+    /// Whether instance runs may set, cancel and list crons.
+    instance_crons: InstanceCronsConfig,
+    instance_send: InstanceSendConfig,
 }
 
 #[derive(Clone)]
@@ -1050,6 +1413,7 @@ impl<S: Segment> EngineServiceImpl<S> {
             node_id,
             claim_registry: ClaimRegistry::new(),
             pull_assignment_gate: None,
+            model_prices: None,
             streamed_pull_enabled,
             worker_sessions: Arc::new(WorkerSessionRegistry::default()),
             poll_attempts: Arc::new(PollAttemptRegistry::default()),
@@ -1064,7 +1428,47 @@ impl<S: Segment> EngineServiceImpl<S> {
             entity_state_write_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             execution_scope: None,
             accept_peer_runtime_mark: true,
+            instance_timer_keys: InstanceTimerKeysConfig::default(),
+            instance_state_mode: Default::default(),
+            instance_crons: InstanceCronsConfig::default(),
+            instance_send: InstanceSendConfig::default(),
+            instance_wait_mode: crate::instance_wait::InstanceWaitMode::Hold,
         }
+    }
+
+    /// Serve durable instance state for unstamped runs and the API only
+    /// under `durable`. A stamped run is served whatever this says.
+    pub fn with_instance_state_mode(
+        mut self,
+        mode: engine_core::instance_state::InstanceStateMode,
+    ) -> Self {
+        self.instance_state_mode = mode;
+        self
+    }
+
+    /// Let instance runs set and cancel timers by key, for the projects the
+    /// config lists. Off unless set.
+    pub fn with_instance_timer_keys(mut self, config: InstanceTimerKeysConfig) -> Self {
+        self.instance_timer_keys = config;
+        self
+    }
+
+    /// Let instance runs set, cancel and list crons. Off unless set.
+    pub fn with_instance_crons(mut self, config: InstanceCronsConfig) -> Self {
+        self.instance_crons = config;
+        self
+    }
+
+    /// Let instance runs send messages with `ctx.send`. Off unless set.
+    pub fn with_instance_send(mut self, config: InstanceSendConfig) -> Self {
+        self.instance_send = config;
+        self
+    }
+
+    /// Set whether an instance run's pause releases its instance.
+    pub fn with_instance_wait_mode(mut self, mode: crate::instance_wait::InstanceWaitMode) -> Self {
+        self.instance_wait_mode = mode;
+        self
     }
 
     /// Stop treating the peer runtime-authored header as proof of a runtime
@@ -1303,14 +1707,22 @@ impl<S: Segment> EngineServiceImpl<S> {
         activation::lease_loss_failures(&states, now_unix_ns()).map_err(activation_error_to_status)
     }
 
-    async fn append_activation_record(
+    /// Append an activation's journal record, with metadata stamped on it: a
+    /// model call's reservation on its `started` record, for the fold to
+    /// check against the run's cost cap, or what a capped call cost on its
+    /// completion or failure.
+    async fn append_activation_record_stamped(
         &self,
         current: Option<ActivationState>,
         canonical: &activation::ActivationJournalRecord,
         validated_run: Option<&Run>,
+        stamps: Vec<(&'static str, String)>,
     ) -> Result<(ActivationState, Offset, bool), EngineError> {
         let mut record =
             activation::to_engine_record(canonical, now_unix_ns()).map_err(EngineError::from)?;
+        for (key, value) in stamps {
+            record.metadata.insert(key.to_string(), value);
+        }
         if let Some(run) = validated_run {
             ActivationLeaseGuard {
                 lease_id: run.lease_id.clone(),
@@ -1383,6 +1795,434 @@ impl<S: Segment> EngineServiceImpl<S> {
         Ok((state, offset, false))
     }
 
+    /// The tool policy's verdict for a tool call on a validated run. A run
+    /// without the start stamp is never decided, so with the mode off every
+    /// begin is today's. Care comes from the agent the worker registered, and
+    /// an earlier answer from the approvals projection.
+    async fn tool_policy_verdict(
+        &self,
+        run: &Run,
+        request: &BeginActivationRequest,
+        activation_id: &str,
+        first_start: bool,
+    ) -> Result<engine_core::tool_policy::Verdict, Status> {
+        use engine_core::tool_policy::{self as policy, CallFacts, Care, PolicyMode, Verdict};
+        let mode = PolicyMode::from_stamp(
+            run.metadata
+                .get(policy::META_TOOL_POLICY)
+                .map(String::as_str),
+        );
+        if mode == PolicyMode::Off {
+            // A worker declares a call for approval only on a run it saw
+            // stamped. Refuse rather than run it unapproved when the run
+            // isn't decided here.
+            if request.requires_confirmation {
+                return Err(Status::failed_precondition(
+                    "the call declares it needs approval, but the run isn't under the tool policy",
+                ));
+            }
+            return Ok(Verdict::Allow);
+        }
+        let care = if request.requires_confirmation {
+            // The worker that holds the tool declares its care on the begin,
+            // so a tool on a handoff target, an agent used as a tool or one
+            // added after registration is decided too.
+            Care::AlwaysRequireApproval
+        } else {
+            match self.registered_care(run, request)? {
+                Some(care) => care,
+                // An agent registered without the flag is an older worker:
+                // its calls are allowed, as today.
+                None => return Ok(Verdict::Allow),
+            }
+        };
+        let prior = if care == Care::AlwaysRequireApproval {
+            let request_id = policy::request_id(activation_id, &request.input_digest);
+            self.recorded_tool_policy_decision(run, &request_id, first_start)
+                .await?
+        } else {
+            None
+        };
+        Ok(policy::decide(
+            mode,
+            &CallFacts {
+                tool: &request.display_name,
+                step_id: activation_id,
+                input_digest: &request.input_digest,
+                instance_run: true,
+                care,
+                prior,
+            },
+        ))
+    }
+
+    /// A tool's care from the agent the worker registered for the run.
+    fn registered_care(
+        &self,
+        run: &Run,
+        request: &BeginActivationRequest,
+    ) -> Result<Option<engine_core::tool_policy::Care>, Status> {
+        use engine_core::tool_policy as policy;
+        let route = self.registered_route(run, &request.worker_session_id)?;
+        Ok(policy::care_from_route_config(
+            route
+                .config
+                .get(policy::ROUTE_CONFIG_CONFIRMATION_TOOLS)
+                .map(String::as_str),
+            &request.display_name,
+        ))
+    }
+
+    /// The route the lease's worker registered for the run's agent. A call
+    /// never runs unchecked, and a wait never commits without its expiry:
+    /// when the registration can't be read here, the worker retries.
+    fn registered_route(
+        &self,
+        run: &Run,
+        worker_session_id: &str,
+    ) -> Result<engine_proto::ComponentRouteSpec, Status> {
+        let session = self
+            .worker_sessions
+            .get_current(&run.lease_worker_id, worker_session_id)
+            .ok_or_else(|| Status::unavailable("the worker's session isn't readable yet"))?;
+        let demand_key = engine_core::demand::DemandKey::from_run(run)
+            .map_err(|error| Status::failed_precondition(format!("run component: {error}")))?;
+        self.worker_session_component_route(&session, &demand_key)
+            .ok_or_else(|| Status::unavailable("the agent's registration isn't readable yet"))
+    }
+
+    /// An answer recorded for a tool-policy request. A request still pending
+    /// means the answer that resumed the run isn't projected yet, so the
+    /// worker retries rather than asking again.
+    ///
+    /// An approval found past its request's expiry before the call ever
+    /// started is recorded as expired, once, and denies the call (PERM-89).
+    /// `first_start` says the call has never started: a retried call already
+    /// used its approval.
+    async fn recorded_tool_policy_decision(
+        &self,
+        run: &Run,
+        request_id: &str,
+        first_start: bool,
+    ) -> Result<Option<engine_core::tool_policy::RecordedDecision>, Status> {
+        use engine_core::tool_policy::RecordedDecision;
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("materialized store not configured"))?;
+        let Some(data) =
+            WorkflowQueryStore::load_approval(store.as_ref(), &run.project_id, request_id)
+                .await
+                .map_err(engine_err_to_status)?
+        else {
+            return Ok(None);
+        };
+        let approval = engine_proto::Approval::decode(data.as_slice())
+            .map_err(|error| Status::internal(format!("decode approval: {error}")))?;
+        // Only the runtime's own request for this run counts. Any other
+        // approval with the same id, which a worker could write before the
+        // request exists, is not an answer to this call.
+        if approval.run_id != run.run_id
+            || !engine_core::tool_policy::is_tool_policy_payload(&approval.payload)
+        {
+            return Ok(None);
+        }
+        let expires_at_ns = approval.expires_at.as_ref().map(|at| {
+            at.seconds
+                .saturating_mul(1_000_000_000)
+                .saturating_add(i64::from(at.nanos))
+        });
+        match approval.status.as_str() {
+            "approved" if first_start && expires_at_ns.is_some() => {
+                // Another node may have found it expired first, by its
+                // clock: what it recorded stands.
+                if self.call_expired_recorded(run, request_id).await? {
+                    return Ok(Some(RecordedDecision::CallExpired));
+                }
+                if !engine_core::tool_policy::approval_outlived(expires_at_ns, now_unix_ns()) {
+                    return Ok(Some(RecordedDecision::Approved));
+                }
+                self.append_call_expired(run, request_id).await?;
+                Ok(Some(RecordedDecision::CallExpired))
+            }
+            "approved" => Ok(Some(RecordedDecision::Approved)),
+            "rejected" | "cancelled" => Ok(Some(RecordedDecision::Rejected)),
+            engine_core::tool_policy::DECISION_EXPIRED => Ok(Some(RecordedDecision::Expired)),
+            _ => Err(Status::unavailable(
+                "the approval's answer isn't readable yet",
+            )),
+        }
+    }
+
+    /// Whether a begin already recorded that this request's approval
+    /// outlived it.
+    async fn call_expired_recorded(&self, run: &Run, request_id: &str) -> Result<bool, Status> {
+        use engine_core::tool_policy::{
+            APPROVAL_CALL_EXPIRED_EVENT, APPROVAL_KIND_TOOL_POLICY, META_APPROVAL_ID,
+            META_APPROVAL_KIND,
+        };
+        let records = self
+            .read_by_run_id(Request::new(ReadByRunIdRequest {
+                project_id: run.project_id.clone(),
+                run_id: run.run_id.clone(),
+                event_types: vec![APPROVAL_CALL_EXPIRED_EVENT.to_string()],
+                ..Default::default()
+            }))
+            .await?
+            .into_inner()
+            .records;
+        Ok(records.iter().any(|record| {
+            record.metadata.get(META_APPROVAL_ID).map(String::as_str) == Some(request_id)
+                && record.metadata.get(META_APPROVAL_KIND).map(String::as_str)
+                    == Some(APPROVAL_KIND_TOOL_POLICY)
+        }))
+    }
+
+    /// Record that an approved call's request expired before the call
+    /// started. Its slot is the request's, so a repeated begin, here or on
+    /// another node, keeps the first.
+    async fn append_call_expired(&self, run: &Run, request_id: &str) -> Result<(), Status> {
+        use engine_core::tool_policy::{
+            APPROVAL_CALL_EXPIRED_EVENT, APPROVAL_KIND_TOOL_POLICY, CALL_EXPIRED_REASON,
+            META_APPROVAL_ID, META_APPROVAL_KIND,
+        };
+        let timestamp_ns = now_unix_ns();
+        let record = Record {
+            offset: Offset::ZERO,
+            project_id: run.project_id.clone(),
+            run_id: run.run_id.clone(),
+            event_type: APPROVAL_CALL_EXPIRED_EVENT.to_string(),
+            data: Bytes::from(
+                serde_json::to_vec(&json!({
+                    "approval_id": request_id,
+                    "reason": CALL_EXPIRED_REASON,
+                    "checked_at_ns": timestamp_ns,
+                }))
+                .map_err(|error| Status::internal(format!("encode call expiry: {error}")))?,
+            ),
+            timestamp_ns,
+            step_key: None,
+            correlation_id: None,
+            parent_event_id: None,
+            metadata: std::collections::HashMap::from([
+                (META_APPROVAL_ID.to_string(), request_id.to_string()),
+                (
+                    META_APPROVAL_KIND.to_string(),
+                    APPROVAL_KIND_TOOL_POLICY.to_string(),
+                ),
+            ]),
+            data_type: "json".to_string(),
+            data_checksum: None,
+            data_compressed: false,
+        };
+        let offsets = self
+            .segment
+            .append_batch(std::slice::from_ref(&record))
+            .await
+            .map_err(engine_err_to_status)?;
+        if let Some(offset) = offsets.first() {
+            let mut record = record;
+            record.offset = *offset;
+            self.cache.put(Arc::new(record));
+        }
+        Ok(())
+    }
+
+    /// Record that a call needs approval. It isn't a request yet: requests
+    /// are written only with their wait. Its slot is the request, so a
+    /// repeated begin of the same call decides once.
+    async fn append_policy_decided(
+        &self,
+        run: &Run,
+        request: &BeginActivationRequest,
+        activation_id: &str,
+        request_id: &str,
+    ) -> Result<(), Status> {
+        use engine_core::tool_policy as policy;
+        let arguments = serde_json::from_slice::<serde_json::Value>(&request.input_data)
+            .unwrap_or_else(|_| {
+                serde_json::Value::String(String::from_utf8_lossy(&request.input_data).into())
+            });
+        let input_digest: String = request
+            .input_digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let mut body = json!({
+            "step_id": activation_id,
+            "tool": request.display_name,
+            "input_digest": input_digest,
+            "request_id": request_id,
+            "outcome": "require_approval",
+            "arguments": arguments,
+        });
+        let mut data = serde_json::to_vec(&body)
+            .map_err(|error| Status::internal(format!("encode policy decision: {error}")))?;
+        // The arguments are for the approver's eyes; a call too big to show
+        // in one record is still decided, by its digest.
+        if data.len() > engine_core::types::MAX_JOURNAL_RECORD_BYTES / 2 {
+            body["arguments"] = serde_json::Value::Null;
+            body["arguments_omitted"] = json!(true);
+            data = serde_json::to_vec(&body)
+                .map_err(|error| Status::internal(format!("encode policy decision: {error}")))?;
+        }
+        let record = Record {
+            offset: Offset::ZERO,
+            project_id: run.project_id.clone(),
+            run_id: run.run_id.clone(),
+            event_type: policy::POLICY_DECIDED_EVENT.to_string(),
+            data: Bytes::from(data),
+            timestamp_ns: now_unix_ns(),
+            step_key: None,
+            correlation_id: Some(format!("policy-{request_id}")),
+            parent_event_id: None,
+            metadata: std::collections::HashMap::from([
+                (policy::META_APPROVAL_ID.to_string(), request_id.to_string()),
+                (
+                    policy::META_APPROVAL_KIND.to_string(),
+                    policy::APPROVAL_KIND_TOOL_POLICY.to_string(),
+                ),
+                ("activation_id".to_string(), activation_id.to_string()),
+                ("tool".to_string(), request.display_name.clone()),
+            ]),
+            data_type: "json".to_string(),
+            data_checksum: None,
+            data_compressed: false,
+        };
+        let outcome = self
+            .segment
+            .append_batch_with_outcome(std::slice::from_ref(&record))
+            .await
+            .map_err(engine_err_to_status)?;
+        if let (Some(offset), Some(true)) = (outcome.offsets.first(), outcome.appended.first()) {
+            let mut record = record;
+            record.offset = *offset;
+            self.cache.put(Arc::new(record));
+        }
+        Ok(())
+    }
+
+    /// Append `head`, a `SUSPENDED_WHILE_ACTIVE` failure for every open
+    /// attempt other than `keep_activation_id`, then `tail`, as one batch.
+    /// Both suspensions share it: a timer suspension and an approval wait
+    /// each release the run's lease, so no attempt may stay open past them.
+    /// The outer error is final; the inner one is the append's own, for the
+    /// caller to map.
+    async fn append_settling_open_attempts(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        keep_activation_id: &str,
+        timestamp_ns: i64,
+        head: &[Record],
+        tail: &[Record],
+    ) -> Result<Result<(Vec<Record>, engine_core::traits::AppendOutcome), EngineError>, EngineError>
+    {
+        let mut attempts_left = SUSPENSION_APPEND_ATTEMPTS;
+        loop {
+            let open_states = self
+                .segment
+                .list_nonterminal_activation_authority(project_id, run_id)
+                .await
+                .map_err(|error| activation_append_error(keep_activation_id, error))?;
+            let sibling_records = activation::suspension_sibling_failures(
+                &open_states,
+                keep_activation_id,
+                timestamp_ns,
+            )
+            .map_err(EngineError::from)?;
+            let mut records = Vec::with_capacity(head.len() + sibling_records.len() + tail.len());
+            records.extend_from_slice(head);
+            records.extend(sibling_records);
+            records.extend_from_slice(tail);
+            match self.segment.append_batch_with_outcome(&records).await {
+                Ok(outcome) => return Ok(Ok((records, outcome))),
+                // A step finished between the read and the append, so its
+                // result holds the slot the failure wanted. A step finishing
+                // must not cost the suspension: nothing was written, so read
+                // again.
+                Err(EngineError::Activation(ActivationError::PayloadConflict {
+                    activation_id,
+                    ..
+                })) if activation_id != keep_activation_id && attempts_left > 1 => {
+                    attempts_left -= 1;
+                }
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+    }
+
+    /// Another commit of the same wait won between the read and the append,
+    /// and its lease release is why this one lost. Replay the winner, or
+    /// return `status` when there is none.
+    async fn replay_lost_wait(
+        &self,
+        req: &engine_proto::CommitApprovalWaitRequest,
+        wait_id: &str,
+        status: Status,
+    ) -> Result<Response<engine_proto::CommitApprovalWaitResponse>, Status> {
+        let journal = self
+            .tool_policy_journal(&req.project_id, &req.run_id)
+            .await
+            .map_err(|_| status.clone())?;
+        match journal.waits.get(wait_id) {
+            Some(offset) => Ok(Response::new(engine_proto::CommitApprovalWaitResponse {
+                wait_id: wait_id.to_string(),
+                accepted_journal_offset: offset.0,
+                replayed: true,
+            })),
+            None => Err(status),
+        }
+    }
+
+    /// The tool policy's records on a run: each request's decision, the
+    /// requests already in a committed wait, and each wait's offset.
+    async fn tool_policy_journal(
+        &self,
+        project_id: &str,
+        run_id: &str,
+    ) -> Result<ToolPolicyJournal, Status> {
+        use engine_core::tool_policy::{
+            APPROVAL_WAITING_EVENT, META_APPROVAL_ID, META_WAIT_ID, POLICY_DECIDED_EVENT,
+        };
+        let records = self
+            .read_by_run_id(Request::new(ReadByRunIdRequest {
+                project_id: project_id.to_string(),
+                run_id: run_id.to_string(),
+                event_types: vec![
+                    POLICY_DECIDED_EVENT.to_string(),
+                    APPROVAL_WAITING_EVENT.to_string(),
+                ],
+                ..Default::default()
+            }))
+            .await?
+            .into_inner()
+            .records;
+        let mut journal = ToolPolicyJournal::default();
+        for record in records {
+            let data: serde_json::Value =
+                serde_json::from_slice(&record.data).unwrap_or(serde_json::Value::Null);
+            if record.event_type == POLICY_DECIDED_EVENT {
+                if let Some(id) = record.metadata.get(META_APPROVAL_ID) {
+                    journal.decided.entry(id.clone()).or_insert(data);
+                }
+            } else if record.event_type == APPROVAL_WAITING_EVENT {
+                if let Some(wait_id) = record.metadata.get(META_WAIT_ID) {
+                    journal
+                        .waits
+                        .entry(wait_id.clone())
+                        .or_insert(Offset(record.offset));
+                }
+                for request in data["requests"].as_array().into_iter().flatten() {
+                    if let Some(id) = request["request_id"].as_str() {
+                        journal.committed.insert(id.to_string());
+                    }
+                }
+            }
+        }
+        Ok(journal)
+    }
+
     /// Commit the activation suspension, run pause, and timer schedule as one
     /// same-partition journal transaction. The activation record owns retry
     /// identity; an exact RPC retry observes the suspended aggregate and never
@@ -1453,24 +2293,7 @@ impl<S: Segment> EngineServiceImpl<S> {
         // same durable batch as the suspension and timer. A newer assignment
         // racing this append must reject the entire batch at the lease fence.
         if let Some(run) = run {
-            LeaseFence {
-                kind: if run_uses_pull_lease(run) {
-                    LeaseFenceKind::PullCompletion
-                } else {
-                    LeaseFenceKind::PushCompletion
-                },
-                lease_id: run.lease_id.clone(),
-                worker_id: run.lease_worker_id.clone(),
-                session_hash: run
-                    .metadata
-                    .get(engine_core::lease_fence::RUN_META_LEASE_SESSION_HASH)
-                    .cloned()
-                    .unwrap_or_default(),
-                attempt: run.attempt,
-                received_at_ms: timestamp_ns / 1_000_000,
-                expiry_reason: None,
-            }
-            .stamp(&mut pause_record);
+            run_lease_fence(run, timestamp_ns).stamp(&mut pause_record);
         }
 
         let mut timer_metadata = shared_metadata.clone();
@@ -1509,44 +2332,26 @@ impl<S: Segment> EngineServiceImpl<S> {
 
         // Settle other open attempts before the pause releases their lease.
         // The suspension stays first: its offset is the accepted offset below.
-        let mut attempts_left = SUSPENSION_APPEND_ATTEMPTS;
-        let (records, outcome) = loop {
-            let open_states = self
-                .segment
-                .list_nonterminal_activation_authority(&request.project_id, &request.run_id)
-                .await
-                .map_err(|error| activation_append_error(&request.activation_id, error))?;
-            let sibling_records = activation::suspension_sibling_failures(
-                &open_states,
+        let (records, outcome) = match self
+            .append_settling_open_attempts(
+                &request.project_id,
+                &request.run_id,
                 &request.activation_id,
                 timestamp_ns,
+                std::slice::from_ref(&activation_record),
+                &[pause_record, timer_record],
             )
-            .map_err(EngineError::from)?;
-            let mut records = Vec::with_capacity(sibling_records.len() + 3);
-            records.push(activation_record.clone());
-            records.extend(sibling_records);
-            records.push(pause_record.clone());
-            records.push(timer_record.clone());
-            match self.segment.append_batch_with_outcome(&records).await {
-                Ok(outcome) => break (records, outcome),
-                // A step finished between the read and the append, so its result
-                // holds the slot the failure wanted. A step finishing must not
-                // cost the suspension: nothing was written, so read again.
-                Err(EngineError::Activation(ActivationError::PayloadConflict {
-                    activation_id,
-                    ..
-                })) if activation_id != request.activation_id && attempts_left > 1 => {
-                    attempts_left -= 1;
-                }
-                Err(EngineError::LeaseFenceMismatch { .. }) => {
-                    return Err(EngineError::Activation(ActivationError::StaleAuthority {
-                        activation_id: request.activation_id.clone(),
-                        request_attempt: request.attempt,
-                        current_attempt: current.current_attempt.attempt,
-                    }));
-                }
-                Err(error) => return Err(activation_append_error(&request.activation_id, error)),
+            .await?
+        {
+            Ok(appended) => appended,
+            Err(EngineError::LeaseFenceMismatch { .. }) => {
+                return Err(EngineError::Activation(ActivationError::StaleAuthority {
+                    activation_id: request.activation_id.clone(),
+                    request_attempt: request.attempt,
+                    current_attempt: current.current_attempt.attempt,
+                }));
             }
+            Err(error) => return Err(activation_append_error(&request.activation_id, error)),
         };
         outcome
             .validate_cardinality(records.len(), "activation suspension append")
@@ -1709,14 +2514,11 @@ impl<S: Segment> EngineServiceImpl<S> {
                 }
                 status
             })?;
-        let projected_session_hash = run
-            .metadata
-            .get(engine_core::lease_fence::RUN_META_LEASE_SESSION_HASH)
-            .map(String::as_str)
-            .unwrap_or_default();
         let session_matches = if run_uses_pull_lease(&run) {
-            engine_core::lease_fence::worker_session_hash(worker_session_id)
-                == projected_session_hash
+            // The request names no worker; a session token is signed for one,
+            // so it is checked against the lease's worker.
+            self.pull_session_holds_lease(&run, &run.lease_worker_id, worker_session_id)
+                .await
         } else {
             // PUSH execution uses the durable lease worker as its session
             // identity. Its complete assignment also carries a session hash,
@@ -1749,15 +2551,246 @@ impl<S: Segment> EngineServiceImpl<S> {
         }
     }
 
-    fn reject_worker_mutation_authority(&self, reason: &'static str) -> Result<(), Status> {
+    fn reject_worker_mutation_authority(
+        &self,
+        record: &Record,
+        reason: &'static str,
+        detail: &str,
+    ) -> Result<(), Status> {
         if let Some(metrics) = &self.metrics {
             metrics
                 .stale_worker_mutations
                 .add(1, &[opentelemetry::KeyValue::new("reason", reason)]);
         }
+        // The worker sees only the status; without this line a refused
+        // completion is invisible in the runtime's own logs. A worker that
+        // really lost its lease retries, so one line per reason and project
+        // per second keeps a burst from flooding the log. The lease id stays
+        // out of the line: the run id finds it.
+        if let Some(suppressed) =
+            worker_mutation_refusal_log().admit(reason, &record.project_id, Instant::now())
+        {
+            let metadata = |key: &str| {
+                record
+                    .metadata
+                    .get(key)
+                    .map(String::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            tracing::warn!(
+                reason,
+                detail,
+                project_id = %record.project_id,
+                run_id = %record.run_id,
+                event_type = %record.event_type,
+                worker_id = %metadata("worker_id"),
+                attempt = %metadata(engine_core::lease_fence::RUN_META_LEASE_ATTEMPT),
+                suppressed,
+                "worker lifecycle mutation refused"
+            );
+        }
         Err(Status::failed_precondition(format!(
             "worker lifecycle mutation rejected: {reason}"
         )))
+    }
+
+    /// Turn an instance run's follow-up request, already checked against the
+    /// worker's lease, into the follow-up's timer on the run's own inbox. The
+    /// inbox and the run template come from the run as projected, never from
+    /// the worker.
+    async fn resolve_followup_request(&self, record: &mut Record) -> Result<(), Status> {
+        if record.event_type != engine_core::instance::INSTANCE_FOLLOWUP_REQUESTED_EVENT {
+            return Ok(());
+        }
+        let run = self
+            .authoritative_completion_run(&record.project_id, &record.run_id, None)
+            .await?;
+        // With timers by key on, a follow-up is set as a keyed timer, so an
+        // older SDK, or a worker writing the record itself, is held to the
+        // same delay, content and pending limits as `ctx.timers.set`. With
+        // them off, replicas may not read keyed timers yet, so it keeps the
+        // legacy record.
+        let timer = if self.instance_timer_keys.enabled() {
+            let now_ns = now_unix_ns();
+            engine_core::instance::followup_timer_request(record, now_ns).and_then(|request| {
+                engine_core::instance::instance_timer_record(
+                    &record.project_id,
+                    &record.run_id,
+                    &run.metadata,
+                    &request,
+                    now_ns,
+                )
+            })
+        } else {
+            engine_core::instance::followup_timer_record(record, &run.metadata)
+        }
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        *record = timer;
+        Ok(())
+    }
+
+    /// Turn an instance run's message request, already checked against the
+    /// worker's lease, into the message on the run's own inbox. Refused while
+    /// as many of the instance's messages as an inbox may hold are still
+    /// waiting to be delivered, so a stuck destination can't pile them up.
+    async fn resolve_message_request(&self, record: &mut Record) -> Result<(), Status> {
+        if record.event_type != engine_core::instance::INSTANCE_MESSAGE_REQUESTED_EVENT {
+            return Ok(());
+        }
+        let run = self
+            .authoritative_completion_run(&record.project_id, &record.run_id, None)
+            .await?;
+        let message = engine_core::instance::message_record(record, &run.metadata)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        if let Some(store) = &self.store {
+            let held = store
+                .pending_runtime_deliveries(
+                    &message.project_id,
+                    &message.run_id,
+                    engine_core::instance::MAX_HELD_MESSAGES,
+                )
+                .await
+                .map_err(engine_err_to_status)?;
+            if held.is_some_and(|held| held >= engine_core::instance::MAX_HELD_MESSAGES) {
+                return Err(Status::resource_exhausted(format!(
+                    "{} messages to this user are still waiting to be delivered",
+                    engine_core::instance::MAX_HELD_MESSAGES
+                )));
+            }
+        }
+        *record = message;
+        Ok(())
+    }
+
+    /// Mark a worker's `run.failed` as the end of its run at its cost cap,
+    /// when the cap refused one of the run's model calls before it failed.
+    /// That refusal is how the cap usually ends a run: the step fails, and
+    /// the agent's code ends the run unless it catches it. Such a run isn't
+    /// retried, since a retry repeats the runaway, and it names
+    /// `run_cost_cap`, so the runs API and its dead-lettered events give that
+    /// reason as they do for the supervisor's cancel at the cap.
+    async fn mark_cost_cap_failure(
+        &self,
+        record: &mut Record,
+        run_metadata: &std::collections::HashMap<String, String>,
+    ) {
+        if record.event_type != "run.failed"
+            || !engine_core::instance_placement::is_instance_run_id(&record.run_id)
+            || engine_core::run_spend::run_cap(run_metadata).is_none()
+            || !self
+                .cap_refused_a_call(&record.project_id, &record.run_id)
+                .await
+        {
+            return;
+        }
+        record
+            .metadata
+            .insert("workerless_retryable".to_string(), "false".to_string());
+        record.metadata.insert(
+            engine_processor::run_state_machine::TERMINAL_REASON_META.to_string(),
+            engine_core::run_spend::RUN_COST_CAP_ERROR.to_string(),
+        );
+    }
+
+    /// Mark a `run.failed` that arrives through Append, as a push run's
+    /// terminal does from the coordinator, the way CompleteJob marks a pull
+    /// run's: as the end of its run at its cost cap. Without this a push run
+    /// the cap stopped is retried, which repeats the spend the cap exists to
+    /// stop. Only an instance run's failure costs a read of the run.
+    async fn mark_appended_cost_cap_failure(&self, record: &mut Record) {
+        if record.event_type != "run.failed"
+            || !engine_core::instance_placement::is_instance_run_id(&record.run_id)
+        {
+            return;
+        }
+        match self
+            .authoritative_completion_run(&record.project_id, &record.run_id, None)
+            .await
+        {
+            Ok(run) => self.mark_cost_cap_failure(record, &run.metadata).await,
+            Err(status) => tracing::warn!(
+                run_id = %record.run_id,
+                error = %status,
+                "instance run unreadable; its failure keeps its retries"
+            ),
+        }
+    }
+
+    /// Whether the cost cap refused one of the run's model calls. The run's
+    /// lease entry says so as soon as this node holds the refused call's
+    /// record, since the two are written together; this node's projections
+    /// may not have applied it yet. A run whose refusal predates that mark is
+    /// found in its journal: a failed model activation with the
+    /// `run_cost_cap` code. An unreadable journal reads as no refusal, so the
+    /// failure keeps its retries.
+    async fn cap_refused_a_call(&self, project_id: &str, run_id: &str) -> bool {
+        if let Ok(Some(lease)) = self
+            .segment
+            .load_run_lease_authority(project_id, run_id)
+            .await
+        {
+            if lease.spend_cap_refused {
+                return true;
+            }
+        }
+        let failed = format!(
+            "{}.failed",
+            engine_core::activation::event_prefix(engine_proto::ActivationKind::Model as i32)
+                .unwrap_or("lm")
+        );
+        let records = if let Some(backend) = self.completion_append_backend() {
+            backend
+                .read_by_run_id(project_id, run_id, Offset::ZERO, Some(vec![failed.clone()]))
+                .await
+                .ok()
+        } else if let Some(store) = self.store.as_ref() {
+            RunQueryStore::load_run_events(store.as_ref(), project_id, run_id, 0)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        records.unwrap_or_default().iter().any(|record| {
+            record.event_type == failed
+                && matches!(
+                    engine_core::activation::from_engine_record(record),
+                    Ok(Some(engine_core::activation::ActivationJournalRecord {
+                        event: Some(engine_core::activation::Event::Failed(failure)),
+                        ..
+                    })) if failure.error_code == engine_core::run_spend::RUN_COST_CAP_ERROR
+                )
+        })
+    }
+
+    /// Mark a worker's pause of an instance run that releases the instance,
+    /// already checked against the worker's lease. [`mark_pause`] decides;
+    /// the run is read only when it could be marked, so `hold` mode and plain
+    /// runs cost no read. A run that can't be read isn't marked, and stays the
+    /// active, paused run rather than having its pause refused.
+    ///
+    /// [`mark_pause`]: crate::instance_wait::mark_pause
+    async fn mark_instance_wait(&self, record: &mut Record) {
+        let mode = self.instance_wait_mode;
+        let markable = record.event_type == "run.paused"
+            && mode == crate::instance_wait::InstanceWaitMode::Release
+            && engine_core::instance_placement::is_instance_run_id(&record.run_id);
+        let run_metadata = if markable {
+            self.authoritative_completion_run(&record.project_id, &record.run_id, None)
+                .await
+                .map(|run| run.metadata)
+                .unwrap_or_else(|status| {
+                    tracing::warn!(
+                        run_id = %record.run_id,
+                        error = %status,
+                        "instance run unreadable; its pause keeps the instance"
+                    );
+                    std::collections::HashMap::new()
+                })
+        } else {
+            std::collections::HashMap::new()
+        };
+        crate::instance_wait::mark_pause(mode, record, &run_metadata);
     }
 
     /// Verify that a worker-authored lifecycle record still belongs to the
@@ -1796,7 +2829,7 @@ impl<S: Segment> EngineServiceImpl<S> {
             .await
             .or_else(|status| {
                 if status.code() == tonic::Code::NotFound {
-                    self.reject_worker_mutation_authority("run_not_found")?;
+                    self.reject_worker_mutation_authority(record, "run_not_found", "")?;
                 }
                 Err(status)
             })?;
@@ -1811,7 +2844,7 @@ impl<S: Segment> EngineServiceImpl<S> {
             ));
         }
         if !matches!(run.status.as_str(), "assigned" | "started") {
-            return self.reject_worker_mutation_authority("run_not_active");
+            return self.reject_worker_mutation_authority(record, "run_not_active", &run.status);
         }
         if legacy_unleased_push_mutation_allowed(
             &run,
@@ -1822,7 +2855,7 @@ impl<S: Segment> EngineServiceImpl<S> {
         }
         let received_at_ms = now_ms();
         if run.lease_expires_at_ms <= received_at_ms {
-            return self.reject_worker_mutation_authority("lease_expired");
+            return self.reject_worker_mutation_authority(record, "lease_expired", "");
         }
 
         let worker_id = record
@@ -1849,30 +2882,25 @@ impl<S: Segment> EngineServiceImpl<S> {
             .get("dispatch_mode")
             .map(|value| value.to_ascii_lowercase());
         if worker_id.is_empty() {
-            return self.reject_worker_mutation_authority("worker_id_missing");
+            return self.reject_worker_mutation_authority(record, "worker_id_missing", "");
         }
         if worker_session_id.is_empty() {
-            return self.reject_worker_mutation_authority("worker_session_id_missing");
+            return self.reject_worker_mutation_authority(record, "worker_session_id_missing", "");
         }
         if lease_id.is_empty() {
-            return self.reject_worker_mutation_authority("lease_id_missing");
+            return self.reject_worker_mutation_authority(record, "lease_id_missing", "");
         }
         if lease_attempt.is_none() {
-            return self.reject_worker_mutation_authority("lease_attempt_missing");
+            return self.reject_worker_mutation_authority(record, "lease_attempt_missing", "");
         }
         if dispatch_mode.is_none() {
-            return self.reject_worker_mutation_authority("dispatch_mode_missing");
+            return self.reject_worker_mutation_authority(record, "dispatch_mode_missing", "");
         }
 
         let projected_attempt = run
             .metadata
             .get(engine_core::lease_fence::RUN_META_LEASE_ATTEMPT)
             .and_then(|value| value.parse::<u32>().ok());
-        let projected_session_hash = run
-            .metadata
-            .get(engine_core::lease_fence::RUN_META_LEASE_SESSION_HASH)
-            .map(String::as_str)
-            .unwrap_or_default();
         let projected_pull = run_uses_pull_lease(&run);
         let mode_matches = if projected_pull {
             dispatch_mode.as_deref() == Some("pull")
@@ -1880,22 +2908,32 @@ impl<S: Segment> EngineServiceImpl<S> {
             dispatch_mode.as_deref() == Some("push")
         };
         let session_matches = if projected_pull {
-            engine_core::lease_fence::worker_session_hash(worker_session_id)
-                == projected_session_hash
+            self.pull_session_holds_lease(&run, worker_id, worker_session_id)
+                .await
         } else {
             worker_session_id == run.lease_worker_id
         };
-        let active = run.project_id == record.project_id
-            && run.run_id == record.run_id
-            && !run.lease_id.is_empty()
-            && lease_id == run.lease_id
-            && worker_id == run.lease_worker_id
-            && lease_attempt == Some(run.attempt)
-            && projected_attempt == Some(run.attempt)
-            && mode_matches
-            && session_matches;
-        if !active {
-            return self.reject_worker_mutation_authority("authority_stale");
+        // Name the first field that differs, so a refusal in the log says
+        // whether the worker held another lease, attempt or session.
+        let mismatch = if run.project_id != record.project_id || run.run_id != record.run_id {
+            Some("run")
+        } else if run.lease_id.is_empty() {
+            Some("no_lease")
+        } else if lease_id != run.lease_id {
+            Some("lease_id")
+        } else if worker_id != run.lease_worker_id {
+            Some("worker_id")
+        } else if lease_attempt != Some(run.attempt) || projected_attempt != Some(run.attempt) {
+            Some("attempt")
+        } else if !mode_matches {
+            Some("dispatch_mode")
+        } else if !session_matches {
+            Some("session")
+        } else {
+            None
+        };
+        if let Some(mismatch) = mismatch {
+            return self.reject_worker_mutation_authority(record, "authority_stale", mismatch);
         }
 
         if !projected_pull && is_push_terminal_mutation(&record.event_type) {
@@ -2200,6 +3238,43 @@ impl<S: Segment> EngineServiceImpl<S> {
         }
     }
 
+    /// Where the worker's gossip route stands relative to `session`.
+    fn worker_session_route(&self, session: &WorkerSession) -> WorkerSessionRoute {
+        {
+            // Without gossip there are no routes: a session this process did
+            // not register (a token from before a restart) cannot be routed.
+            let _ = session;
+            WorkerSessionRoute::MovedOn
+        }
+    }
+
+    /// Whether `session` may act on a lease from this node: registered here,
+    /// or the session the worker's gossip route names.
+    ///
+    /// Gossip publishes a registration on a tick, so for a few hundred
+    /// milliseconds after a worker registers on another node, the route
+    /// here can still name its older session, or nothing. A lease action in
+    /// that window waits, briefly and boundedly, for the route to catch up
+    /// rather than refusing a session the worker legitimately holds. A route
+    /// that names a newer session, or this session as no longer alive, is
+    /// refused at once.
+    async fn worker_session_route_settles(&self, session: &WorkerSession) -> bool {
+        if session.registered_locally {
+            return true;
+        }
+        let deadline = Instant::now() + WORKER_SESSION_ROUTE_CATCH_UP;
+        loop {
+            match self.worker_session_route(session) {
+                WorkerSessionRoute::Current => return true,
+                WorkerSessionRoute::MovedOn => return false,
+                WorkerSessionRoute::Behind if Instant::now() >= deadline => return false,
+                WorkerSessionRoute::Behind => {
+                    tokio::time::sleep(WORKER_SESSION_ROUTE_POLL_INTERVAL).await;
+                }
+            }
+        }
+    }
+
     fn record_worker_session_heartbeat(&self, session: &WorkerSession, active_invocations: u32) {
         self.refresh_worker_session_route(session, Some(active_invocations), None);
     }
@@ -2291,6 +3366,17 @@ impl<S: Segment> EngineServiceImpl<S> {
         self
     }
 
+    /// Give the service model prices. Agent instance runs it assigns from
+    /// then on carry the default cost cap, and their model calls are
+    /// reserved against it.
+    pub fn with_model_prices(
+        mut self,
+        prices: Arc<dyn engine_core::run_spend::ModelPrices>,
+    ) -> Self {
+        self.model_prices = Some(prices);
+        self
+    }
+
     fn pull_assignment_gate_decision(
         &self,
         run_id: &str,
@@ -2342,7 +3428,7 @@ impl<S: Segment> EngineServiceImpl<S> {
             .ok_or_else(|| Status::permission_denied("worker session is not active"))?;
         if session.project_id != req.project_id
             || session.worker_id != req.worker_id
-            || (!session.registered_locally && !self.worker_session_route_is_active(&session))
+            || !self.worker_session_route_settles(&session).await
         {
             return Err(Status::permission_denied(
                 "worker session does not own this project",
@@ -2352,24 +3438,20 @@ impl<S: Segment> EngineServiceImpl<S> {
         let run = self
             .authoritative_completion_run(&req.project_id, &req.run_id, None)
             .await?;
-        let session_hash = pull_workers::worker_session_hash(&req.worker_session_id);
-        let projected_session_hash = run
-            .metadata
-            .get(engine_core::lease_fence::RUN_META_LEASE_SESSION_HASH)
-            .map(String::as_str)
-            .unwrap_or_default();
         let projected_attempt = run
             .metadata
             .get(engine_core::lease_fence::RUN_META_LEASE_ATTEMPT)
             .and_then(|value| value.parse::<u32>().ok());
-        let active = run.project_id == req.project_id
+        let session_holds_lease = self
+            .pull_session_holds_lease(&run, &req.worker_id, &req.worker_session_id)
+            .await;
+        let active = session_holds_lease
+            && run.project_id == req.project_id
             && run.deployment_id == session.deployment_id
             && run.lease_id == req.lease_id
             && run.lease_worker_id == req.worker_id
             && run.attempt == attempt
             && projected_attempt == Some(attempt)
-            && !session_hash.is_empty()
-            && projected_session_hash == session_hash
             && matches!(run.status.as_str(), "assigned" | "started")
             && run.lease_expires_at_ms > now_ms();
         if !active {
@@ -2408,7 +3490,8 @@ fn activation_append_error(activation_id: &str, error: EngineError) -> EngineErr
         | EngineError::StaleEpoch { .. }
         | EngineError::EpochAhead { .. }
         | EngineError::NotPartitionOwner { .. }
-        | EngineError::PartitionNotWritable { .. }) => error,
+        | EngineError::PartitionNotWritable { .. }
+        | EngineError::RunCostCap { .. }) => error,
         error => EngineError::Activation(ActivationError::UnknownWriteOutcome {
             activation_id: activation_id.to_string(),
             reason: error.to_string(),
@@ -2453,7 +3536,7 @@ fn engine_err_to_status(e: EngineError) -> Status {
             Status::failed_precondition(error.to_string())
         }
         EngineError::InvalidArgument(msg) => Status::invalid_argument(msg),
-        error @ EngineError::LeaseFenceMismatch { .. } => {
+        error @ (EngineError::LeaseFenceMismatch { .. } | EngineError::RunCostCap { .. }) => {
             Status::failed_precondition(error.to_string())
         }
         EngineError::InvocationConflict { run_id } => Status::already_exists(format!(
@@ -2484,15 +3567,18 @@ fn engine_err_to_status(e: EngineError) -> Status {
 fn poll_outcome_to_response(
     outcome: PollOutcome,
     slot_scaling: Option<engine_proto::SlotScalingHint>,
+    revoked_runs: Vec<engine_proto::RevokedRun>,
 ) -> Result<Response<PollJobResponse>, Status> {
     match outcome {
         PollOutcome::Assigned(job) => Ok(Response::new(PollJobResponse {
             job: Some(*job),
             slot_scaling,
+            revoked_runs,
         })),
         PollOutcome::DeadlineExpired => Ok(Response::new(PollJobResponse {
             job: None,
             slot_scaling,
+            revoked_runs,
         })),
         PollOutcome::Rejected(PollRejection::SessionInactive) => {
             Err(Status::permission_denied("worker session is not active"))
@@ -2652,9 +3738,171 @@ fn activation_error_to_status(error: ActivationError) -> Status {
     Status::with_details(grpc_code, message, Bytes::from(details.encode_to_vec()))
 }
 
+/// What [`EngineServiceImpl::tool_policy_journal`] reads from a run.
+#[derive(Default)]
+struct ToolPolicyJournal {
+    decided: std::collections::HashMap<String, serde_json::Value>,
+    committed: std::collections::HashSet<String>,
+    waits: std::collections::HashMap<String, Offset>,
+}
+
+/// The fence a run's own lease puts on a record, so the record appends only
+/// while that exact lease still holds the run.
+fn run_lease_fence(run: &Run, timestamp_ns: i64) -> LeaseFence {
+    LeaseFence {
+        kind: if run_uses_pull_lease(run) {
+            LeaseFenceKind::PullCompletion
+        } else {
+            LeaseFenceKind::PushCompletion
+        },
+        lease_id: run.lease_id.clone(),
+        worker_id: run.lease_worker_id.clone(),
+        session_hash: run
+            .metadata
+            .get(engine_core::lease_fence::RUN_META_LEASE_SESSION_HASH)
+            .cloned()
+            .unwrap_or_default(),
+        attempt: run.attempt,
+        received_at_ms: timestamp_ns / 1_000_000,
+        expiry_reason: None,
+    }
+}
+
+/// An approval wait's batch, around the sibling failures: one
+/// `approval.requested` per request, then `approval.waiting` (PERM-127's
+/// payload, which agent-outbox announces), and after the failures the
+/// lease-fenced `workflow.paused` that frees the worker (PERM-98). Every part
+/// is derived from the run and the decisions, so a retry builds the same
+/// batch.
+fn approval_wait_records(
+    run: &Run,
+    wait_id: &str,
+    decided: &[(String, serde_json::Value)],
+    worker_session_id: &str,
+    timestamp_ns: i64,
+    expires_at_ns: i64,
+) -> Result<(Vec<Record>, Vec<Record>), EngineError> {
+    use engine_core::tool_policy as policy;
+    let record = |event_type: &str, data: serde_json::Value, metadata: Vec<(&str, String)>| {
+        let data = serde_json::to_vec(&data)
+            .map_err(|error| EngineError::Internal(format!("encode {event_type}: {error}")))?;
+        Ok::<_, EngineError>(Record {
+            offset: Offset::ZERO,
+            project_id: run.project_id.clone(),
+            run_id: run.run_id.clone(),
+            event_type: event_type.to_string(),
+            data: Bytes::from(data),
+            timestamp_ns,
+            step_key: None,
+            correlation_id: Some(format!("approval-wait-{wait_id}")),
+            parent_event_id: None,
+            metadata: metadata
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .chain([
+                    (policy::META_WAIT_ID.to_string(), wait_id.to_string()),
+                    (
+                        policy::META_APPROVAL_KIND.to_string(),
+                        policy::APPROVAL_KIND_TOOL_POLICY.to_string(),
+                    ),
+                ])
+                .collect(),
+            data_type: "json".to_string(),
+            data_checksum: None,
+            data_compressed: false,
+        })
+    };
+    let answerable_by = policy::TOOL_CALL_ANSWERABLE_BY;
+    let mut head = Vec::with_capacity(decided.len() + 1);
+    let mut requests = Vec::with_capacity(decided.len());
+    for (request_id, decision) in decided {
+        let tool = decision["tool"].as_str().unwrap_or_default().to_string();
+        let request = json!({
+            "kind": policy::APPROVAL_KIND_TOOL_POLICY,
+            "request_id": request_id,
+            "wait_id": wait_id,
+            "tool": tool,
+            "step_id": decision["step_id"],
+            "input_digest": decision["input_digest"],
+            "arguments": decision["arguments"],
+            "answerable_by": answerable_by,
+        });
+        head.push(record(
+            "approval.requested",
+            json!({
+                "kind": policy::APPROVAL_KIND_TOOL_POLICY,
+                "wait_id": wait_id,
+                "tool": tool,
+                "step_id": decision["step_id"],
+                "input_digest": decision["input_digest"],
+                "arguments": decision["arguments"],
+                "answerable_by": answerable_by,
+                "required_roles": answerable_by,
+                "expires_at_ns": expires_at_ns,
+                "payload": request,
+            }),
+            vec![
+                (policy::META_APPROVAL_ID, request_id.clone()),
+                ("name", tool.clone()),
+            ],
+        )?);
+        requests.push(json!({
+            "request_id": request_id,
+            "tool": tool,
+            "answerable_by": answerable_by,
+        }));
+    }
+    let thread_id = policy::thread_of(&run.input_data);
+    let (key_kind, key) = policy::instance_key_of(&run.metadata);
+    head.push(record(
+        policy::APPROVAL_WAITING_EVENT,
+        json!({
+            "wait_id": wait_id,
+            "instance": {
+                "agent": run.component_name,
+                "key_kind": key_kind,
+                "key": key,
+            },
+            "run_id": run.run_id,
+            "thread_id": thread_id,
+            "label": policy::UNKNOWN_LABEL,
+            "requests": requests,
+        }),
+        // The payload is PERM-127's fields, which agent-outbox announces;
+        // the wait's expiry rides beside it.
+        vec![(policy::META_EXPIRES_AT_NS, expires_at_ns.to_string())],
+    )?);
+    let mut pause = record(
+        "workflow.paused",
+        json!({
+            "status": "suspended",
+            "reason": policy::PAUSE_REASON_APPROVAL,
+            "wait_id": wait_id,
+            "request_ids": decided.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+        }),
+        vec![
+            (
+                engine_core::lease_fence::META_RESUME_SOURCE_ID,
+                format!("{}{wait_id}", policy::APPROVAL_WAIT_RESUME_SOURCE_PREFIX),
+            ),
+            ("worker_session_id", worker_session_id.to_string()),
+        ],
+    )?;
+    run_lease_fence(run, timestamp_ns).stamp(&mut pause);
+    Ok((head, vec![pause]))
+}
+
 fn begin_activation_response(
     decision: engine_core::activation::BeginDecision,
+    reservation: Option<&engine_core::run_spend::ReservationStamp>,
 ) -> BeginActivationResponse {
+    // Only a call that runs needs to know its limit.
+    let spend = reservation
+        .filter(|_| decision.outcome == BeginActivationOutcome::Execute)
+        .map(|stamp| engine_proto::ActivationSpendReceipt {
+            max_output_tokens: stamp.max_output_tokens,
+            reservation_micros: stamp.micros,
+        });
     let conflict = decision.conflict.map(|conflict| ActivationConflictReceipt {
         error_code: ActivationErrorCode::NondeterministicReplay as i32,
         expected_input_digest: conflict.expected_input_digest,
@@ -2682,7 +3930,19 @@ fn begin_activation_response(
             accepted_journal_offset: decision.accepted_offset.unwrap_or(Offset::ZERO).0,
         }
     });
+    let (approval, policy) = match decision.policy {
+        Some(engine_core::activation::PolicyOutcome::ApprovalRequired { request_id }) => (
+            Some(engine_proto::ActivationApprovalReceipt { request_id }),
+            None,
+        ),
+        Some(engine_core::activation::PolicyOutcome::Denied { result, reason }) => (
+            None,
+            Some(engine_proto::ActivationPolicyReceipt { result, reason }),
+        ),
+        None => (None, None),
+    };
     BeginActivationResponse {
+        spend,
         outcome: decision.outcome as i32,
         activation_id: decision.activation_id,
         attempt: decision.attempt,
@@ -2692,6 +3952,8 @@ fn begin_activation_response(
         conflict,
         wait,
         unknown_outcome,
+        approval,
+        policy,
     }
 }
 
@@ -3328,6 +4590,87 @@ async fn list_runs_merged_with_hot_window<M: RunQueryStore + ?Sized>(
     })
 }
 
+impl<S: Segment> EngineServiceImpl<S> {
+    /// Read the run's projected row with the records of the requested types
+    /// that the projection hasn't applied to it yet, or why those can't be
+    /// bounded. `None` when the hot tier has no row for the run.
+    async fn load_run_with_unapplied(
+        &self,
+        store: &dyn EngineServiceStore,
+        req: &GetRunRequest,
+    ) -> Result<
+        Option<(
+            Vec<u8>,
+            Result<Vec<engine_proto::Record>, UnappliedFallback>,
+        )>,
+        Status,
+    > {
+        let partition_count = self.segment.partition_count();
+        let mut last_row = None;
+        for _ in 0..UNAPPLIED_READ_ATTEMPTS {
+            // Read how far the projection got before reading the run. The
+            // projection writes a record's run changes and its applied
+            // offset in one batch, so the run read next reflects at least
+            // every record up to this offset.
+            let before = projection_applied_offset(store, &req.run_id, partition_count).await;
+            let Some(row) = RunQueryStore::load_run(store, &req.project_id, &req.run_id)
+                .await
+                .map_err(engine_err_to_status)?
+            else {
+                return Ok(None);
+            };
+            let applied = match before {
+                Ok(applied) => applied,
+                Err(fallback) => return Ok(Some((row, Err(fallback)))),
+            };
+            // And after: if the projection applied a record in between, the
+            // row may reflect records the cache doesn't hold yet (the
+            // processor caches its own records only after committing them),
+            // and folding the older ones it does hold could move the status
+            // backwards. Reread rather than guess which records the row has.
+            match projection_applied_offset(store, &req.run_id, partition_count).await {
+                Ok(after) if after == applied => {}
+                Ok(_) => {
+                    last_row = Some(row);
+                    continue;
+                }
+                Err(fallback) => return Ok(Some((row, Err(fallback)))),
+            }
+            let unapplied =
+                match sealed_segments_within(store, &req.run_id, applied, partition_count).await {
+                    Ok(()) => {
+                        let event_types = req
+                            .unapplied_event_types
+                            .iter()
+                            .map(String::as_str)
+                            .collect();
+                        unapplied_records_after(
+                            &self.cache,
+                            &req.project_id,
+                            &req.run_id,
+                            &event_types,
+                            applied,
+                            partition_count,
+                        )
+                    }
+                    Err(fallback) => Err(fallback),
+                };
+            return Ok(Some((row, unapplied)));
+        }
+        Ok(last_row.map(|row| (row, Err(UnappliedFallback::ProjectionMoving))))
+    }
+}
+
+/// Decode an append request's durability level before anything is written.
+/// Unset is `None`, the runtime default; a level this runtime does not know
+/// is refused rather than guessed.
+fn requested_durability(
+    value: i32,
+) -> Result<Option<engine_core::journal_durability::JournalDurability>, Status> {
+    engine_core::journal_durability::JournalDurability::from_proto(value)
+        .map_err(Status::invalid_argument)
+}
+
 #[tonic::async_trait]
 impl<S: Segment> EngineService for EngineServiceImpl<S> {
     #[tracing::instrument(name = "engine.append", skip_all, fields(run_id, event_type))]
@@ -3339,6 +4682,9 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
         let external_identity = external_worker_identity(&request);
         let runtime_authored = runtime_authored_request(&request, self.accept_peer_runtime_mark);
         let req = request.into_inner();
+        let durability = requested_durability(req.durability).inspect_err(|_| {
+            record_append_rpc_metrics(&self.metrics, "append", "failure", start, None);
+        })?;
         let proto_record = match req.record {
             Some(record) => record,
             None => {
@@ -3419,9 +4765,22 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
         let successful_run_completion = requests_successful_run_completion(&record);
         let run_cancellation = requests_run_cancellation(&record);
         let run_lease_expiry = requests_run_lease_expiry(&record, runtime_authored);
+        let asks_followup =
+            record.event_type == engine_core::instance::INSTANCE_FOLLOWUP_REQUESTED_EVENT;
         if !lease_fenced {
             self.validate_worker_mutation_authority(&mut record).await?;
+            self.resolve_followup_request(&mut record).await?;
+            self.resolve_message_request(&mut record).await?;
+            self.mark_instance_wait(&mut record).await;
+            self.mark_appended_cost_cap_failure(&mut record).await;
         }
+        // A follow-up's timer is the runtime's own record, built just above
+        // from a request already screened. With timers by key on it is a
+        // keyed timer, which the screen below refuses from a worker, so it
+        // is let through by its id.
+        let followup_timer_id = (asks_followup && record.event_type == "timer.scheduled")
+            .then(|| record.metadata.get("timer_id").cloned())
+            .flatten();
         if successful_run_completion {
             self.reject_unsettled_required_children(&record.project_id, &record.run_id, None)
                 .await?;
@@ -3455,7 +4814,12 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
                 // Runtime-authored cancellation receipts, screened by the fold.
                 continue;
             }
-            reject_external_internal_event(expanded, runtime_authored)?;
+            let is_followup_timer = expanded.event_type == "timer.scheduled"
+                && followup_timer_id.is_some()
+                && expanded.metadata.get("timer_id") == followup_timer_id.as_ref();
+            if !is_followup_timer {
+                reject_external_internal_event(expanded, runtime_authored)?;
+            }
             if !engine_core::lease_fence::is_lease_fenced(expanded) {
                 self.reject_unfenced_pull_terminal(expanded).await?;
             }
@@ -3474,7 +4838,11 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
             .iter()
             .any(|record| record.event_type == "run.queued");
         let journal_append_started_at = Instant::now();
-        let outcome = match self.segment.append_batch_with_outcome(&records).await {
+        let outcome = match self
+            .segment
+            .append_batch_with_durability(&records, durability)
+            .await
+        {
             Ok(outcome) => outcome,
             Err(err) => {
                 record_pull_queue_commit(
@@ -3557,6 +4925,9 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
         let external_identity = external_worker_identity(&request);
         let runtime_authored = runtime_authored_request(&request, self.accept_peer_runtime_mark);
         let req = request.into_inner();
+        let durability = requested_durability(req.durability).inspect_err(|_| {
+            record_append_rpc_metrics(&self.metrics, "append_batch", "failure", start, None);
+        })?;
         if req.records.is_empty() {
             record_append_rpc_metrics(&self.metrics, "append_batch", "success", start, Some(0));
             return Ok(Response::new(AppendBatchResponse {
@@ -3663,6 +5034,10 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
             }
             self.reject_unfenced_pull_terminal(expanded).await?;
             self.validate_worker_mutation_authority(expanded).await?;
+            self.resolve_followup_request(expanded).await?;
+            self.resolve_message_request(expanded).await?;
+            self.mark_instance_wait(expanded).await;
+            self.mark_appended_cost_cap_failure(expanded).await;
         }
         for (project_id, run_id) in successful_completion_runs {
             self.reject_unsettled_required_children(&project_id, &run_id, None)
@@ -3700,7 +5075,11 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
             .iter()
             .any(|record| record.event_type == "run.queued");
         let journal_append_started_at = Instant::now();
-        let outcome = match self.segment.append_batch_with_outcome(&records).await {
+        let outcome = match self
+            .segment
+            .append_batch_with_durability(&records, durability)
+            .await
+        {
             Ok(outcome) => outcome,
             Err(err) => {
                 record_pull_queue_commit(
@@ -4143,22 +5522,37 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
 
         // Hot tier: CF_RUNS holds the canonical Run proto for any run
         // still within RocksDB retention.
-        if let Some(data) = RunQueryStore::load_run(store.as_ref(), &req.project_id, &req.run_id)
-            .await
-            .map_err(engine_err_to_status)?
-        {
+        let hot = if req.unapplied_event_types.is_empty() {
+            RunQueryStore::load_run(store.as_ref(), &req.project_id, &req.run_id)
+                .await
+                .map_err(engine_err_to_status)?
+                .map(|data| (data, None))
+        } else {
+            let hot = self.load_run_with_unapplied(store.as_ref(), &req).await?;
+            if let Some(ref m) = self.metrics {
+                let outcome = match &hot {
+                    Some((_, Ok(_))) => "included",
+                    Some((_, Err(fallback))) => fallback.as_str(),
+                    None => "not_projected",
+                };
+                m.get_run_unapplied
+                    .add(1, &[opentelemetry::KeyValue::new("outcome", outcome)]);
+            }
+            hot.map(|(data, unapplied)| (data, Some(unapplied.ok())))
+        };
+        if let Some((data, unapplied)) = hot {
             let run = prost::Message::decode(data.as_slice())
                 .map_err(|e| Status::internal(format!("decode run: {e}")))?;
+            let unapplied = unapplied.flatten();
             return Ok(Response::new(GetRunResponse {
                 run: Some(run),
                 found: true,
+                unapplied_included: unapplied.is_some(),
+                unapplied_records: unapplied.unwrap_or_default(),
             }));
         }
 
-        Ok(Response::new(GetRunResponse {
-            run: None,
-            found: false,
-        }))
+        Ok(Response::new(GetRunResponse::default()))
     }
 
     async fn list_routing_workers(
@@ -4250,14 +5644,65 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
             &req.lease_authority,
         )
         .map_err(activation_error_to_status)?;
+        // The policy decides only a tool call about to write `started`: a
+        // new call, or one retried. Those begins validate the run's authority
+        // anyway, so it is read once, here, and reused below.
+        let policy_applies = req.kind == engine_proto::ActivationKind::Tool as i32
+            && current
+                .as_ref()
+                .is_none_or(|state| state.status == engine_proto::ActivationStatus::RetryReady);
+        let mut early_run: Option<Option<Run>> = None;
+        let verdict = if policy_applies {
+            let authority_started_at = Instant::now();
+            let authority = self
+                .validate_activation_run_authority(
+                    &req.project_id,
+                    &req.run_id,
+                    &activation_id,
+                    issued_attempt,
+                    &req.worker_session_id,
+                    &req.run_authority,
+                    &req.lease_authority,
+                )
+                .await;
+            record_activation_phase(
+                &self.metrics,
+                "begin",
+                "validate_run_authority",
+                if authority.is_ok() { "ok" } else { "error" },
+                authority_started_at,
+            );
+            let run = authority?;
+            let verdict = match run.as_ref() {
+                Some(run) => {
+                    self.tool_policy_verdict(run, &req, &activation_id, current.is_none())
+                        .await?
+                }
+                None => engine_core::tool_policy::Verdict::Allow,
+            };
+            if let engine_core::tool_policy::Verdict::RequireApproval { request_id } = &verdict {
+                if let Some(run) = run.as_ref() {
+                    self.append_policy_decided(run, &req, &activation_id, request_id)
+                        .await?;
+                }
+            }
+            early_run = Some(run);
+            verdict
+        } else {
+            engine_core::tool_policy::Verdict::Allow
+        };
         let command = BeginActivationCommand {
             request: req,
             issued_fence_token: fence_token,
+            verdict,
         };
         let transition = activation::decide_begin(current.as_ref(), &command)
             .map_err(activation_error_to_status)?;
 
-        let validated_run = if !transition.records.is_empty() {
+        let validated_run = if let Some(run) = early_run.filter(|_| !transition.records.is_empty())
+        {
+            run
+        } else if !transition.records.is_empty() {
             let authority_started_at = Instant::now();
             let authority = self
                 .validate_activation_run_authority(
@@ -4282,11 +5727,85 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
             None
         };
 
+        // A model call on a run with a cost cap is reserved, or refused,
+        // before it starts.
+        let spend_plan = match (transition.records.first(), validated_run.as_ref()) {
+            (Some(_), Some(run)) => self.plan_model_call_spend(run, &command.request)?,
+            _ => None,
+        };
+        let reservation = match &spend_plan {
+            Some(run_spend::SpendPlan::Reserve(stamp)) => Some(*stamp),
+            _ => None,
+        };
+        let refusal = match (&spend_plan, transition.records.first()) {
+            (
+                Some(run_spend::SpendPlan::Refuse {
+                    error_code,
+                    error_data,
+                }),
+                Some(_),
+            ) => Some((*error_code, error_data.clone())),
+            _ => None,
+        };
+        if let (Some((error_code, error_data)), Some(started), ActivationDecision::Begin(begin)) =
+            (refusal, transition.records.first(), &transition.decision)
+        {
+            let decision = self
+                .append_spend_refusal(
+                    current,
+                    started,
+                    &command,
+                    begin.attempt,
+                    validated_run.as_ref(),
+                    error_code,
+                    error_data,
+                )
+                .await?;
+            return Ok(Response::new(begin_activation_response(decision, None)));
+        }
+
         let decision = if let Some(canonical) = transition.records.first() {
             let append_started_at = Instant::now();
+            let stamps = reservation
+                .iter()
+                .map(|stamp| {
+                    (
+                        engine_core::run_spend::META_SPEND_RESERVATION,
+                        engine_core::run_spend::encode_reservation(stamp),
+                    )
+                })
+                .collect();
             let append_result = self
-                .append_activation_record(current, canonical, validated_run.as_ref())
+                .append_activation_record_stamped(
+                    current.clone(),
+                    canonical,
+                    validated_run.as_ref(),
+                    stamps,
+                )
                 .await;
+            // The fold refused this call's reservation: record the refusal
+            // instead. Only a reserved call can be refused, and only by its
+            // own run's cap; any other error goes back to the caller as is.
+            if let (Err(error), Some(_)) = (&append_result, reservation) {
+                if let (Some(error_data), ActivationDecision::Begin(begin)) = (
+                    run_spend::cap_refusal(error, &command.request.run_id),
+                    &transition.decision,
+                ) {
+                    self.count_spend_refusal(engine_core::run_spend::RUN_COST_CAP_ERROR);
+                    let decision = self
+                        .append_spend_refusal(
+                            current,
+                            canonical,
+                            &command,
+                            begin.attempt,
+                            validated_run.as_ref(),
+                            engine_core::run_spend::RUN_COST_CAP_ERROR,
+                            error_data,
+                        )
+                        .await?;
+                    return Ok(Response::new(begin_activation_response(decision, None)));
+                }
+            }
             record_activation_phase(
                 &self.metrics,
                 "begin",
@@ -4326,7 +5845,10 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
             decision
         };
         tracing::Span::current().record("outcome", tracing::field::debug(decision.outcome));
-        Ok(Response::new(begin_activation_response(decision)))
+        Ok(Response::new(begin_activation_response(
+            decision,
+            reservation.as_ref(),
+        )))
     }
 
     #[tracing::instrument(
@@ -4439,9 +5961,24 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
             }
         };
         if let Some(canonical) = transition.records.first() {
+            let stamps = self
+                .capped_call_cost(
+                    &current,
+                    &command.request.activation_id,
+                    command.request.usage.as_ref(),
+                )
+                .await
+                .map_err(engine_err_to_status)?
+                .map(|cost| vec![("cost_micros", cost.to_string())])
+                .unwrap_or_default();
             let append_started_at = Instant::now();
             let append_result = self
-                .append_activation_record(Some(current), canonical, validated_run.as_ref())
+                .append_activation_record_stamped(
+                    Some(current),
+                    canonical,
+                    validated_run.as_ref(),
+                    stamps,
+                )
                 .await;
             record_activation_phase(
                 &self.metrics,
@@ -4525,8 +6062,25 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
             }
         };
         if let Some(canonical) = transition.records.first() {
+            // A failed model call books what it reported it billed, so its
+            // record carries that cost, as a completion's does.
+            let stamps = self
+                .capped_call_cost(
+                    &current,
+                    &command.request.activation_id,
+                    command.request.usage.as_ref(),
+                )
+                .await
+                .map_err(engine_err_to_status)?
+                .map(|cost| vec![("cost_micros", cost.to_string())])
+                .unwrap_or_default();
             let (accepted_state, offset, appended) = self
-                .append_activation_record(Some(current), canonical, validated_run.as_ref())
+                .append_activation_record_stamped(
+                    Some(current),
+                    canonical,
+                    validated_run.as_ref(),
+                    stamps,
+                )
                 .await
                 .map_err(engine_err_to_status)?;
             if appended {
@@ -4549,6 +6103,170 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
             attempt: decision.attempt,
             status: decision.status as i32,
             accepted_journal_offset: decision.accepted_offset.unwrap_or(Offset::ZERO).0,
+        }))
+    }
+
+    #[tracing::instrument(
+        name = "engine.commit_approval_wait",
+        skip_all,
+        fields(project_id, run_id, wait_id)
+    )]
+    async fn commit_approval_wait(
+        &self,
+        request: Request<engine_proto::CommitApprovalWaitRequest>,
+    ) -> Result<Response<engine_proto::CommitApprovalWaitResponse>, Status> {
+        let external_identity = external_worker_identity(&request);
+        let req = request.into_inner();
+        self.authorize_external_run(external_identity.as_ref(), &req.project_id, &req.run_id)
+            .await?;
+        self.validate_project_scope(&req.project_id)?;
+        let mut request_ids = req.request_ids.clone();
+        request_ids.sort_unstable();
+        request_ids.dedup();
+        if request_ids.is_empty() || request_ids.iter().any(String::is_empty) {
+            return Err(Status::invalid_argument(
+                "an approval wait names at least one request",
+            ));
+        }
+        let wait_id = engine_core::tool_policy::wait_id(&req.run_id, &request_ids);
+        tracing::Span::current().record("project_id", tracing::field::display(&req.project_id));
+        tracing::Span::current().record("run_id", tracing::field::display(&req.run_id));
+        tracing::Span::current().record("wait_id", tracing::field::display(&wait_id));
+
+        // A repeated commit, after a lost reply or a failover, replays the
+        // first: its lease is already released, so this comes before the
+        // authority check.
+        let journal = self
+            .tool_policy_journal(&req.project_id, &req.run_id)
+            .await?;
+        if let Some(offset) = journal.waits.get(&wait_id) {
+            return Ok(Response::new(engine_proto::CommitApprovalWaitResponse {
+                wait_id,
+                accepted_journal_offset: offset.0,
+                replayed: true,
+            }));
+        }
+        let mut decided = Vec::with_capacity(request_ids.len());
+        for request_id in &request_ids {
+            if journal.committed.contains(request_id) {
+                return Err(Status::failed_precondition(format!(
+                    "request {request_id} is already in another approval wait"
+                )));
+            }
+            let decision = journal.decided.get(request_id).ok_or_else(|| {
+                Status::unavailable(format!(
+                    "no policy decision for request {request_id} is readable yet"
+                ))
+            })?;
+            decided.push((request_id.clone(), decision.clone()));
+        }
+
+        let run = self
+            .validate_activation_run_authority(
+                &req.project_id,
+                &req.run_id,
+                &format!("approval-wait:{wait_id}"),
+                0,
+                &req.worker_session_id,
+                &req.run_authority,
+                &req.lease_authority,
+            )
+            .await?
+            .ok_or_else(|| Status::failed_precondition("approval waits need the run store"))?;
+        // Each request's expiry is fixed here, once: the agent's own, from
+        // the route its worker registered, or 72 hours (PERM-87). A repeated
+        // commit replays the first, above.
+        let route = self.registered_route(&run, &req.worker_session_id)?;
+        let expiry_s = engine_core::tool_policy::approval_expiry_s(
+            route
+                .config
+                .get(engine_core::tool_policy::ROUTE_CONFIG_APPROVAL_EXPIRY_S)
+                .map(String::as_str),
+        );
+        let timestamp_ns = now_unix_ns();
+        let expires_at_ns =
+            timestamp_ns.saturating_add((expiry_s as i64).saturating_mul(1_000_000_000));
+        let (head, mut tail) = approval_wait_records(
+            &run,
+            &wait_id,
+            &decided,
+            &req.worker_session_id,
+            timestamp_ns,
+            expires_at_ns,
+        )
+        .map_err(engine_err_to_status)?;
+        // In release mode the wait frees its instance, as a worker's pause
+        // does: the mark goes in the same batch, so the run never waits
+        // holding the instance, and the instance projection moves the wait's
+        // open requests with it.
+        // The tail ends with the wait's pause; the mark goes right after it.
+        let mark = tail.last().and_then(|pause| {
+            crate::instance_wait::approval_wait_mark(self.instance_wait_mode, pause, &run.metadata)
+        });
+        if let Some(mark) = mark {
+            tail.push(mark);
+        }
+        // The wait's expiry timer, on the run, in the same batch: a wait
+        // never commits without the timer that ends it.
+        tail.push(
+            engine_core::tool_policy::approval_expiry_timer(
+                &run.project_id,
+                &run.run_id,
+                &wait_id,
+                &request_ids,
+                expires_at_ns,
+                timestamp_ns,
+            )
+            .map_err(Status::internal)?,
+        );
+        let waiting_index = head.len() - 1;
+        let appended = self
+            .append_settling_open_attempts(
+                &req.project_id,
+                &req.run_id,
+                "",
+                timestamp_ns,
+                &head,
+                &tail,
+            )
+            .await
+            .map_err(engine_err_to_status)?;
+        let (records, outcome) = match appended {
+            Ok(appended) => appended,
+            Err(EngineError::LeaseFenceMismatch { .. }) => {
+                return self
+                    .replay_lost_wait(
+                        &req,
+                        &wait_id,
+                        Status::failed_precondition(
+                            "the run's lease changed before the approval wait was committed",
+                        ),
+                    )
+                    .await;
+            }
+            Err(error) => return Err(engine_err_to_status(error)),
+        };
+        if outcome.offsets.len() != records.len()
+            || outcome.appended.iter().any(|appended| !appended)
+        {
+            return self
+                .replay_lost_wait(
+                    &req,
+                    &wait_id,
+                    Status::unavailable(
+                        "the approval wait didn't append as one new batch; retry the commit",
+                    ),
+                )
+                .await;
+        }
+        for (mut record, offset) in records.into_iter().zip(outcome.offsets.iter().copied()) {
+            record.offset = offset;
+            self.cache.put(Arc::new(record));
+        }
+        Ok(Response::new(engine_proto::CommitApprovalWaitResponse {
+            wait_id,
+            accepted_journal_offset: outcome.offsets[waiting_index].0,
+            replayed: false,
         }))
     }
 
@@ -4998,20 +6716,27 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
         tracing::Span::current()
             .record("deployment_id", tracing::field::display(&req.deployment_id));
 
+        // Without the managed control plane there are no agent instances, so
+        // a keyed agent would run as plain runs, breaking its promise of one
+        // run at a time per instance. Refuse it where the worker can see why.
+        if !false {
+            refuse_per_user_agents(&req.components)?;
+        }
+
+        let mut req = req;
+        self.stamp_agent_caps(&mut req.components);
+
         let worker_id = req.worker_id.clone();
         let project_id = req.project_id.clone();
         let deployment_id = req.deployment_id.clone();
-        let capabilities = req.capabilities.clone();
-        let components = req.components.clone();
-        let service_name = req.service_name.clone();
-        let service_version = req.service_version.clone();
-        let service_type = req.service_type.clone();
+
         let route_components = engine_core::worker_routing::route_components_from_capabilities(
-            &capabilities,
-            &components,
+            &req.capabilities,
+            &req.components,
         );
 
-        let requested = req.slot_policy.unwrap_or_default();
+        let default_slots = WorkerSlotPolicy::default();
+        let requested = req.slot_policy.as_ref().unwrap_or(&default_slots);
         let requested_max = req.max_slots.max(requested.max_slots);
         let max_slots = if requested_max == 0 {
             100
@@ -5052,13 +6777,26 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
             && runtime_protocol_capabilities.iter().any(|capability| {
                 capability == engine_core::activation::SERVER_SLOT_SCALING_V1_CAPABILITY
             });
+        let negotiated = |name: &str| {
+            req.supported_protocol_capabilities
+                .iter()
+                .any(|capability| capability == name)
+                && runtime_protocol_capabilities
+                    .iter()
+                    .any(|capability| capability == name)
+        };
+        let lease_revocations =
+            negotiated(engine_core::activation::LEASE_REVOCATIONS_V1_CAPABILITY);
         let (session, replaced) = self.worker_sessions.register_with_slot_scaling(
             worker_id.clone(),
             project_id.clone(),
             deployment_id.clone(),
             slot_policy,
             route_components.clone(),
-            server_slot_scaling,
+            pull_workers::NegotiatedSessionFeatures {
+                server_slot_scaling,
+                lease_revocations,
+            },
         );
         if let Some(old) = replaced {
             self.poll_waiters.notify_all(
@@ -5067,7 +6805,6 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
                 PullWakeSource::SessionChange,
             );
         }
-        let _ = (&service_name, &service_version, &service_type);
         self.record_worker_session_heartbeat(&session, 0);
 
         Ok(Response::new(RegisterWorkerSessionResponse {
@@ -5138,11 +6875,19 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
             self.worker_session_demand_keys(&session),
             claim_timeout,
         )
-        .map_err(engine_err_to_status)?;
+        .map_err(engine_err_to_status)?
+        .with_lease_revocations(session.lease_revocations);
         let dispatcher = ServicePullDispatch::new(self, session.clone(), external_identity);
         let outcome = dispatcher.poll(verified.clone(), deadline).await;
+        // The worker's cancelled runs, so it stops them now rather than at
+        // its next lease renewal.
+        let revoked_runs = dispatcher
+            .revoked_for_response(&verified, &outcome)
+            .into_iter()
+            .map(engine_proto::RevokedRun::from)
+            .collect::<Vec<_>>();
         let slot_scaling = None;
-        poll_outcome_to_response(outcome, slot_scaling)
+        poll_outcome_to_response(outcome, slot_scaling, revoked_runs)
     }
 
     #[tracing::instrument(
@@ -5186,7 +6931,7 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
         };
         authorize_external_lease_renewal_mode(external_identity.as_ref(), mode)?;
 
-        let (project_id, deployment_id, attempt, requested_session_hash) = match mode {
+        let (project_id, deployment_id, attempt) = match mode {
             LeaseRenewalMode::Pull => {
                 if req.worker_session_id.is_empty() {
                     return Err(Status::invalid_argument(
@@ -5207,7 +6952,7 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
                         outcome: LeaseRenewalOutcome::SessionInactive as i32,
                     }));
                 };
-                if !session.registered_locally && !self.worker_session_route_is_active(&session) {
+                if !self.worker_session_route_settles(&session).await {
                     self.record_renew_job_lease_result("session_inactive");
                     if legacy_pull {
                         return Err(Status::permission_denied("worker session is not active"));
@@ -5233,7 +6978,6 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
                     session.project_id.clone(),
                     session.deployment_id.clone(),
                     req.attempt,
-                    pull_workers::worker_session_hash(&session.session_id),
                 )
             }
             LeaseRenewalMode::Push => {
@@ -5249,7 +6993,6 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
                     req.project_id.clone(),
                     req.deployment_id.clone(),
                     req.attempt,
-                    String::new(),
                 )
             }
         };
@@ -5257,17 +7000,6 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
         let run = self
             .authoritative_completion_run(&project_id, &req.run_id, None)
             .await?;
-        let session_hash = match mode {
-            LeaseRenewalMode::Pull => requested_session_hash,
-            // Push renewals authenticate with the worker/lease tuple and do
-            // not carry a worker session. Preserve the assignment's durable
-            // hash (empty only for legacy push leases) across renewal.
-            LeaseRenewalMode::Push => run
-                .metadata
-                .get(engine_core::lease_fence::RUN_META_LEASE_SESSION_HASH)
-                .cloned()
-                .unwrap_or_default(),
-        };
         if is_terminal_run_status(&run.status) {
             self.record_renew_job_lease_result("terminal");
             return Ok(Response::new(RenewJobLeaseResponse {
@@ -5277,6 +7009,29 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
             }));
         }
         let attempt = attempt.unwrap_or(run.attempt);
+        let session_hash = match mode {
+            // The session's own hash, unless it is a newer session of the
+            // lease's worker, registered after its token expired, renewing a
+            // lease granted to the older one.
+            LeaseRenewalMode::Pull => {
+                self.pull_lease_fence_session_hash(
+                    &run,
+                    &req.worker_id,
+                    &req.lease_id,
+                    attempt,
+                    &req.worker_session_id,
+                )
+                .await?
+            }
+            // Push renewals authenticate with the worker/lease tuple and do
+            // not carry a worker session. Preserve the assignment's durable
+            // hash (empty only for legacy push leases) across renewal.
+            LeaseRenewalMode::Push => run
+                .metadata
+                .get(engine_core::lease_fence::RUN_META_LEASE_SESSION_HASH)
+                .cloned()
+                .unwrap_or_default(),
+        };
         let lease_timeout_ms = if req.lease_timeout_ms > 0 {
             req.lease_timeout_ms
         } else {
@@ -5588,7 +7343,7 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
         }
         .unwrap_or_else(|| job_id.clone());
 
-        let desired_record = Record {
+        let mut desired_record = Record {
             offset: Offset::ZERO,
             project_id: project_id.clone(),
             run_id: job_id.clone(),
@@ -5603,6 +7358,15 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
             data_checksum: None,
             data_compressed: false,
         };
+        // The run was read above for the lease check, so marking the pause
+        // costs no further read.
+        crate::instance_wait::mark_pause(
+            self.instance_wait_mode,
+            &mut desired_record,
+            &run.metadata,
+        );
+        self.mark_cost_cap_failure(&mut desired_record, &run.metadata)
+            .await;
 
         // Guardrail expansion needs its decision/approval records published
         // only after the same lease fence wins. That contract is outside the
@@ -5630,12 +7394,16 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
             return Err(status);
         }
 
+        let fence_session_hash = self
+            .pull_lease_fence_session_hash(&run, &worker_id, &lease_id, attempt, &worker_session_id)
+            .await
+            .inspect_err(|status| self.record_complete_job_rejected(status.code()))?;
         let terminal = self
             .fenced_completion_record(
                 desired_record,
                 &run,
                 &worker_id,
-                &worker_session_id,
+                &fence_session_hash,
                 &lease_id,
                 attempt,
                 received_at_ms,
@@ -5658,7 +7426,7 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
         if session.project_id != project_id
             || session.deployment_id != run.deployment_id
             || session.worker_id != worker_id
-            || (!session.registered_locally && !self.worker_session_route_is_active(&session))
+            || !self.worker_session_route_settles(&session).await
         {
             let status = Status::permission_denied(
                 "worker session does not own this project/deployment lease",
@@ -6374,6 +8142,76 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
         Ok(Response::new(ListTimersResponse { timers }))
     }
 
+    async fn set_instance_timer(
+        &self,
+        request: Request<engine_proto::SetInstanceTimerRequest>,
+    ) -> Result<Response<engine_proto::InstanceTimer>, Status> {
+        self.set_instance_timer_rpc(request).await
+    }
+
+    async fn cancel_instance_timer(
+        &self,
+        request: Request<engine_proto::CancelInstanceTimerRequest>,
+    ) -> Result<Response<engine_proto::CancelInstanceTimerResponse>, Status> {
+        self.cancel_instance_timer_rpc(request).await
+    }
+
+    async fn change_instance_state(
+        &self,
+        request: Request<engine_proto::ChangeInstanceStateRequest>,
+    ) -> Result<Response<engine_proto::ChangeInstanceStateResponse>, Status> {
+        self.change_instance_state_rpc(request).await
+    }
+
+    async fn read_instance_state(
+        &self,
+        request: Request<engine_proto::ReadInstanceStateRequest>,
+    ) -> Result<Response<engine_proto::ReadInstanceStateResponse>, Status> {
+        self.read_instance_state_rpc(request).await
+    }
+
+    async fn keep_instance_state_reads(
+        &self,
+        request: Request<engine_proto::KeepInstanceStateReadsRequest>,
+    ) -> Result<Response<engine_proto::KeepInstanceStateReadsResponse>, Status> {
+        self.keep_instance_state_reads_rpc(request).await
+    }
+
+    async fn instance_state_history(
+        &self,
+        request: Request<engine_proto::InstanceStateHistoryRequest>,
+    ) -> Result<Response<engine_proto::InstanceStateHistoryResponse>, Status> {
+        self.instance_state_history_rpc(request).await
+    }
+
+    async fn set_instance_cron(
+        &self,
+        request: Request<engine_proto::SetInstanceCronRequest>,
+    ) -> Result<Response<engine_proto::SetInstanceCronResponse>, Status> {
+        self.set_instance_cron_rpc(request).await
+    }
+
+    async fn cancel_instance_cron(
+        &self,
+        request: Request<engine_proto::CancelInstanceCronRequest>,
+    ) -> Result<Response<engine_proto::CancelInstanceCronResponse>, Status> {
+        self.cancel_instance_cron_rpc(request).await
+    }
+
+    async fn list_instance_crons(
+        &self,
+        request: Request<engine_proto::ListInstanceCronsRequest>,
+    ) -> Result<Response<engine_proto::ListInstanceCronsResponse>, Status> {
+        self.list_instance_crons_rpc(request).await
+    }
+
+    async fn send_instance_message(
+        &self,
+        request: Request<engine_proto::SendInstanceMessageRequest>,
+    ) -> Result<Response<engine_proto::SendInstanceMessageResponse>, Status> {
+        self.send_instance_message_rpc(request).await
+    }
+
     async fn list_due_timers(
         &self,
         request: Request<ListDueTimersRequest>,
@@ -6909,6 +8747,52 @@ impl<S: Segment> EngineService for EngineServiceImpl<S> {
 }
 
 #[cfg(test)]
+mod per_user_agent_tests {
+    use super::refuse_per_user_agents;
+
+    fn agent(name: &str, per: Option<&str>) -> engine_proto::ComponentInfo {
+        let mut component = engine_proto::ComponentInfo {
+            name: name.to_string(),
+            ..Default::default()
+        };
+        if let Some(per) = per {
+            component
+                .metadata
+                .insert("per".to_string(), per.to_string());
+        }
+        component
+    }
+
+    #[test]
+    fn a_runtime_without_instances_refuses_a_per_user_agent() {
+        assert!(refuse_per_user_agents(&[agent("digest", None)]).is_ok());
+        let refused =
+            refuse_per_user_agents(&[agent("digest", None), agent("support", Some("user"))])
+                .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(refused.message().contains("support"));
+    }
+
+    // Every key kind the managed runtime serves needs agent instances, so a
+    // `resource` agent is refused as a `user` agent is.
+    #[test]
+    fn a_runtime_without_instances_refuses_a_resource_agent() {
+        let refused = refuse_per_user_agents(&[agent("triager", Some("resource"))]).unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            refused.message().contains("triager"),
+            "{}",
+            refused.message()
+        );
+        assert!(
+            refused.message().contains("per=\"resource\""),
+            "{}",
+            refused.message()
+        );
+    }
+}
+
+#[cfg(test)]
 mod late_event_tests {
     use super::should_drop_after_terminal;
 
@@ -7071,6 +8955,80 @@ mod internal_event_admission_tests {
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
         assert!(error.message().contains("run.terminalizing"));
         assert!(reject_external_internal_event(&record("run.completed"), false).is_ok());
+        assert!(reject_external_internal_event(&record("instance.timer_cancel"), false).is_err());
+        // A dead letter's retry, discard and the sweep's forgetting of kept
+        // decisions are the runtime's alone, as are the archive index's
+        // records.
+        for event_type in [
+            "run.query_archived",
+            "run.query_archive_compacted",
+            engine_core::instance_dead_letters::DEAD_LETTER_RETRY_EVENT,
+            engine_core::instance_dead_letters::DEAD_LETTER_DISCARD_EVENT,
+            engine_core::instance_dead_letters::DEAD_LETTER_OPS_EXPIRED_EVENT,
+        ] {
+            assert!(
+                reject_external_internal_event(&record(event_type), false).is_err(),
+                "{event_type} is runtime-internal"
+            );
+        }
+        let mut keyed_timer = record("timer.scheduled");
+        assert!(reject_external_internal_event(&keyed_timer, false).is_ok());
+        keyed_timer.metadata.insert(
+            engine_core::instance::META_INSTANCE_TIMER_KEY.to_string(),
+            "pr-42".to_string(),
+        );
+        assert!(reject_external_internal_event(&keyed_timer, false).is_err());
+        // Nor may a worker's timer record take a keyed timer's key or id: the
+        // timer store is project-wide, so it would rewrite that timer's row.
+        let mut keyed_key = record("timer.scheduled");
+        keyed_key
+            .metadata
+            .insert("timer_key".to_string(), "instance:pr-42".to_string());
+        assert!(reject_external_internal_event(&keyed_key, false).is_err());
+        for event_type in ["timer.scheduled", "timer.canceled", "timer.fired"] {
+            let mut keyed_id = record(event_type);
+            keyed_id.metadata.insert(
+                "timer_id".to_string(),
+                engine_core::instance::instance_timer_id("run-1", "step-1"),
+            );
+            assert!(
+                reject_external_internal_event(&keyed_id, false).is_err(),
+                "{event_type}"
+            );
+        }
+        // Crons are set and cancelled only through their RPCs, and their
+        // occurrence timers are the runtime's alone.
+        for event_type in ["cron.set", "cron.cancel", "cron.held"] {
+            assert!(
+                reject_external_internal_event(&record(event_type), false).is_err(),
+                "{event_type}"
+            );
+        }
+        let mut cron_key = record("timer.scheduled");
+        cron_key
+            .metadata
+            .insert("timer_key".to_string(), "cron:daily".to_string());
+        assert!(reject_external_internal_event(&cron_key, false).is_err());
+        for event_type in ["timer.scheduled", "timer.canceled", "timer.fired"] {
+            let mut cron_id = record(event_type);
+            cron_id.metadata.insert(
+                "timer_id".to_string(),
+                engine_core::instance_cron::occurrence_timer_id("inbox", "daily", 1, 100),
+            );
+            assert!(
+                reject_external_internal_event(&cron_id, false).is_err(),
+                "{event_type}"
+            );
+        }
+        // A worker's own timers keep the ids and keys they have today.
+        let mut sleep = record("timer.scheduled");
+        sleep
+            .metadata
+            .insert("timer_id".to_string(), "timer-1".to_string());
+        sleep
+            .metadata
+            .insert("timer_key".to_string(), "sleep:cooldown".to_string());
+        assert!(reject_external_internal_event(&sleep, false).is_ok());
 
         let mut reserved_outcome = record("run.failed");
         reserved_outcome.metadata.insert(

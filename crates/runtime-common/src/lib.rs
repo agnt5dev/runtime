@@ -19,6 +19,7 @@ pub mod lifecycle;
 pub mod profiling;
 pub mod span_filter;
 pub mod telemetry;
+pub mod thread_pools;
 pub mod util;
 
 pub use boot::{BootProgress, BootState, BootStatus, BootStep};

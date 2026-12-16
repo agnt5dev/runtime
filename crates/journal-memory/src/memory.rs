@@ -265,7 +265,16 @@ impl MemorySegment {
                     },
                     mode,
                 )? {
-                    AuthorityDecision::Activation { state, obligation } => {
+                    AuthorityDecision::Activation {
+                        state,
+                        obligation,
+                        lease,
+                    } => {
+                        if let Some(lease) = &lease {
+                            pending_run_leases
+                                .insert(lease_key.clone(), encode_run_lease_entry(lease));
+                        }
+
                         pending_activation_heads.insert(
                             activation_head_key(
                                 &state.identity.project_id,
@@ -381,6 +390,16 @@ impl MemorySegment {
 
 #[async_trait]
 impl Segment for MemorySegment {
+    async fn append_batch_with_durability(
+        &self,
+        records: &[engine_core::types::Record],
+        _durability: Option<engine_core::journal_durability::JournalDurability>,
+    ) -> engine_core::error::EngineResult<engine_core::traits::AppendOutcome> {
+        // Only the replicated journal acts on the level; this one
+        // writes as it always does.
+        self.append_batch_with_outcome(records).await
+    }
+
     async fn lookup_invocation(
         &self,
         project_id: &str,
