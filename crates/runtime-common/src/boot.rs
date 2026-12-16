@@ -145,12 +145,18 @@ impl BootState {
 }
 
 /// What it means for a step to run past its bound.
+///
+/// Either way the step is reported in [`BootStatus::overdue`] and boot goes
+/// on: the watchdog never cancels work, so a step that later finishes takes
+/// the node on to serving, and boot-status must say so. Marking the node
+/// failed while the step kept running left boot-status reporting failed
+/// forever on a node that was serving.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepPolicy {
-    /// The step does a fixed amount of work, so exceeding the bound means it
-    /// is stuck. Report it and fail the boot, so the supervisor retries
-    /// against a stated reason instead of a silent wait.
+    /// The step does a fixed amount of work, so exceeding the bound most
+    /// likely means it is stuck, not slow: it is logged as an error for an
+    /// operator to look at.
     FailClosed,
     /// The step's duration is a property of how much history it has to move.
     /// Report it and keep waiting: a slow step is still doing useful work, and
@@ -231,9 +237,9 @@ impl BootStep {
     /// stuck rather than slow.
     ///
     /// The fail-closed bounds are deliberately loose — far above anything the
-    /// step should take. The two errors are not symmetric: a bound set too high
-    /// only delays the report, while one set too low crash-loops a node that
-    /// was merely slow, which is worse than the hang it replaced.
+    /// step should take — so a report of one means something. Neither policy
+    /// stops boot: a node that was merely slow, as on a cold rebuild against
+    /// slow object storage, finishes and serves.
     pub const fn bound(self) -> Duration {
         match self {
             // Lists the committed catalog, which is unbounded until BOOT-503.
@@ -533,9 +539,10 @@ impl BootProgress {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Report the step in flight if it has run past its bound, and act on its
-    /// policy. Returns `true` once boot has reached a terminal state and there
-    /// is nothing left to watch.
+    /// Report the step in flight if it has run past its bound. Returns `true`
+    /// once boot has reached a terminal state and there is nothing left to
+    /// watch; an overdue step never ends the watch, so later steps are
+    /// reported too.
     ///
     /// Reports each step at most once: the point is to name the step that went
     /// long, not to repeat it every tick.
@@ -567,30 +574,33 @@ impl BootProgress {
             bound_ms: bound.as_millis() as u64,
             elapsed_ms: elapsed.as_millis() as u64,
         };
-        tracing::warn!(
-            step = step.as_str(),
-            policy = policy.as_str(),
-            bound_ms = overdue.bound_ms,
-            elapsed_ms = overdue.elapsed_ms,
-            "Boot step ran past its bound"
-        );
-        self.0.tx.send_modify(|status| status.overdue.push(overdue));
-
         if policy == StepPolicy::FailClosed {
-            // A fixed amount of work that has not finished is stuck. Say so;
-            // the supervisor's retry then has a reason attached to it.
-            let _ = self.advance(BootState::Failed);
-            return true;
+            tracing::error!(
+                step = step.as_str(),
+                policy = policy.as_str(),
+                bound_ms = overdue.bound_ms,
+                elapsed_ms = overdue.elapsed_ms,
+                "Boot step ran past its bound; it does fixed work, so it is likely stuck"
+            );
+        } else {
+            tracing::warn!(
+                step = step.as_str(),
+                policy = policy.as_str(),
+                bound_ms = overdue.bound_ms,
+                elapsed_ms = overdue.elapsed_ms,
+                "Boot step ran past its bound"
+            );
         }
+        self.0.tx.send_modify(|status| status.overdue.push(overdue));
         false
     }
 
     /// Watch the step in flight until boot reaches a terminal state.
     ///
-    /// The watchdog reports and, for a fail-closed step, fails the boot. It
-    /// never cancels the work: a step that is slow because it has a lot of
-    /// history to move is still making progress, and abandoning one part-way
-    /// is how partial state gets written.
+    /// The watchdog reports overdue steps and never fails the boot or cancels
+    /// the work: a step that is slow because it has a lot of history to move
+    /// is still making progress, and abandoning one part-way is how partial
+    /// state gets written.
     /// `cancel` resolves when the caller is shutting down. Taking a future
     /// rather than a token keeps this crate independent of which cancellation
     /// type the binary happens to use.
@@ -996,22 +1006,47 @@ mod tests {
         assert!(progress.advance(BootState::Serving).is_err());
     }
 
+    /// A cold rebuild against slow object storage ran `start_replication`
+    /// 3 s past its bound. The step then finished and the node served, but
+    /// boot-status said failed for good. An overdue fixed-work step is
+    /// reported, and the boot still reaches serving once the step finishes.
     #[test]
-    fn an_overdue_fail_closed_step_fails_the_boot_and_names_itself() {
+    fn an_overdue_fail_closed_step_is_reported_and_boot_still_reaches_serving() {
         let (progress, _rx) = overdue_progress();
-        let _guard = progress.begin(BootStep::StartReplication);
+        for state in [
+            BootState::Reachable,
+            BootState::AdmittingStorage,
+            BootState::LocalTruth,
+            BootState::ClaimingOwnership,
+        ] {
+            progress.advance_all(state).unwrap();
+        }
+        let guard = progress.begin(BootStep::StartReplication);
 
         assert!(
-            progress.check_step_bound(),
-            "a failed boot has nothing left to watch"
+            !progress.check_step_bound(),
+            "the watch goes on, so later steps are reported too"
         );
         let status = progress.status();
-        assert_eq!(status.node, BootState::Failed);
+        assert_eq!(status.node, BootState::ClaimingOwnership);
+        assert_eq!(status.overdue[0].step, BootStep::StartReplication);
         assert_eq!(status.overdue[0].policy, StepPolicy::FailClosed);
+        assert_eq!(status.step, Some(BootStep::StartReplication));
+
+        guard.finish();
+        for state in [
+            BootState::ClusterAuthority,
+            BootState::CatchingUp,
+            BootState::Serving,
+        ] {
+            progress.advance_all(state).unwrap();
+        }
+        let status = progress.status();
+        assert!(status.is_serving(), "{status:?}");
         assert_eq!(
-            status.step,
-            Some(BootStep::StartReplication),
-            "a failed boot must name the step it died in"
+            status.overdue.len(),
+            1,
+            "the overdue step stays on the record after boot finishes"
         );
     }
 

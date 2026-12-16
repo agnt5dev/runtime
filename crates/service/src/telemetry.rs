@@ -7,7 +7,7 @@
 //! helpers used by `service.rs`.
 
 use opentelemetry::global;
-use opentelemetry::metrics::{Counter, Gauge, Histogram};
+use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter};
 
 /// Initialize telemetry and construct engine-specific metrics.
 ///
@@ -42,11 +42,20 @@ pub struct EngineMetrics {
     pub append_duration: Histogram<f64>,
     pub append_records: Counter<u64>,
     pub stale_worker_mutations: Counter<u64>,
+    /// Pull lease checks whose session was not the one the lease was granted
+    /// to, by `outcome` (`accepted_newer_session` or `refused`) and `reason`.
+    pub pull_session_lease_checks: Counter<u64>,
     pub checkpoint_phase_duration: Histogram<f64>,
     pub activation_phase_duration: Histogram<f64>,
+    /// Model calls a run's cost cap kept from starting, by `reason`.
+    pub activation_spend_refusals: Counter<u64>,
 
     // --- Cache ---
     pub cache_lookups: Counter<u64>,
+    /// Status reads that asked for the run's unapplied records, by whether
+    /// the engine could bound them (`included`) or why the caller had to
+    /// read the run's whole history instead.
+    pub get_run_unapplied: Counter<u64>,
 
     // --- Pull workers ---
     pub poll_job_count: Counter<u64>,
@@ -82,8 +91,12 @@ pub struct EngineMetrics {
 
 impl EngineMetrics {
     fn new() -> Self {
-        let meter = global::meter("agnt5.runtime");
+        Self::with_meter(&global::meter("agnt5.runtime"))
+    }
 
+    /// Builds the instruments on `meter`. Tests pass a private provider's
+    /// meter to read what the instruments export without the global one.
+    fn with_meter(meter: &Meter) -> Self {
         Self {
             append_duration: meter
                 .f64_histogram("agnt5.runtime.engine.append.duration_ms")
@@ -105,6 +118,12 @@ impl EngineMetrics {
                     "Worker-authored lifecycle mutations rejected by durable lease authority",
                 )
                 .build(),
+            pull_session_lease_checks: meter
+                .u64_counter("agnt5.runtime.engine.pull_session.lease_check")
+                .with_description(
+                    "Pull lease checks presented under a session other than the granted one, labeled by outcome and reason",
+                )
+                .build(),
             checkpoint_phase_duration: meter
                 .f64_histogram("agnt5.runtime.engine.checkpoint.phase.duration_ms")
                 .with_description(
@@ -116,6 +135,12 @@ impl EngineMetrics {
             cache_lookups: meter
                 .u64_counter("agnt5.runtime.engine.cache.lookups")
                 .with_description("Cache lookup count")
+                .build(),
+            get_run_unapplied: meter
+                .u64_counter("agnt5.runtime.engine.get_run.unapplied")
+                .with_description(
+                    "Run status reads asking for unapplied records, by outcome",
+                )
                 .build(),
             poll_job_count: meter
                 .u64_counter("agnt5.runtime.engine.poll_job.count")
@@ -157,7 +182,7 @@ impl EngineMetrics {
                     "Age of a pending run when PollJob evaluates its HA assignment gate",
                 )
                 .with_unit("ms")
-                .with_boundaries(engine_proto::buckets::slow_latency_ms())
+                .with_boundaries(engine_proto::buckets::dispatch_latency_ms())
                 .build(),
             pull_candidate_selection_duration: meter
                 .f64_histogram("agnt5.runtime.engine.pull.candidate_selection.duration_ms")
@@ -188,6 +213,12 @@ impl EngineMetrics {
                 )
                 .with_unit("ms")
                 .with_boundaries(engine_proto::buckets::fast_latency_ms())
+                .build(),
+            activation_spend_refusals: meter
+                .u64_counter("agnt5.runtime.activation.spend_refusals")
+                .with_description(
+                    "Model calls refused on a run with a cost cap, labeled by reason: run_cost_cap, unpriced_model or bounds_missing",
+                )
                 .build(),
             renew_job_lease_count: meter
                 .u64_counter("agnt5.runtime.engine.renew_job_lease.count")
@@ -282,5 +313,40 @@ pub mod attrs {
 
     pub fn cache_result(hit: bool) -> KeyValue {
         KeyValue::new("cache", if hit { "hit" } else { "miss" })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use opentelemetry::metrics::MeterProvider as _;
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+    use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
+
+    #[test]
+    fn queue_age_at_probe_resolves_milliseconds() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let metrics = super::EngineMetrics::with_meter(&provider.meter("test"));
+        metrics.pull_queue_age_at_probe.record(7.0, &[]);
+        provider.force_flush().unwrap();
+
+        let name = "agnt5.runtime.engine.pull.queue_age_at_probe.duration_ms";
+        let bounds: Vec<f64> = exporter
+            .get_finished_metrics()
+            .unwrap()
+            .iter()
+            .flat_map(|rm| rm.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+            .filter(|metric| metric.name() == name)
+            .find_map(|metric| match metric.data() {
+                AggregatedMetrics::F64(MetricData::Histogram(histogram)) => {
+                    histogram.data_points().next().map(|p| p.bounds().collect())
+                }
+                _ => None,
+            })
+            .expect("queue age at probe was not exported as a histogram");
+        assert_eq!(bounds, engine_proto::buckets::DISPATCH_LATENCY_MS);
     }
 }

@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use engine_core::types::Record;
 use engine_proto::Run;
-use opentelemetry::metrics::{Counter, Gauge, Histogram};
+use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter};
 use opentelemetry::KeyValue;
 use prost::Message;
 
@@ -177,6 +177,146 @@ pub fn record_pull_hotpath_durations(record: &Record, run: &Run, partition_id: u
     }
     if let Some(duration_ms) = durations.terminalization_ms {
         metrics.pull_terminalization_ms.record(duration_ms, &labels);
+    }
+}
+
+/// Milliseconds from `from_ns` to `to_ns`, both Unix-epoch nanoseconds. The
+/// reaction-time and queue-to-dispatch histograms share this one rule: a
+/// missing stamp gives no sample, and so does a span that runs backwards,
+/// which only clocks on different nodes disagreeing can produce.
+pub(crate) fn span_ms(from_ns: i64, to_ns: i64) -> Option<f64> {
+    if from_ns <= 0 || to_ns <= 0 || to_ns < from_ns {
+        return None;
+    }
+    Some((to_ns - from_ns) as f64 / 1_000_000.0)
+}
+
+/// Record types whose `timestamp_ns` the runtime itself stamps just before it
+/// appends them: the timer poller (`timer.fired`), the gateway's signal
+/// endpoint (`signal.received` and the `run.resumed` it writes), the
+/// processor's timer resume, and the assignment to a worker. Worker and
+/// caller records are left out: their timestamps come from the client's
+/// clock (an SDK stamps an event when it queues it, then batches it), or
+/// from a time the event describes rather than when it was appended.
+const RUNTIME_STAMPED_EVENT_TYPES: &[&str] = &[
+    "run.assigned",
+    "run.resumed",
+    "signal.received",
+    "timer.fired",
+];
+
+/// When a record was committed, as near as the journal can say, for the
+/// commit-to-apply histogram.
+///
+/// The journal carries no commit time: a commit certificate names an offset,
+/// not a moment. Two stand-ins come close, each a little before the commit:
+/// the service's receipt time on a lease-fenced record a worker sent
+/// (`agnt5_fence_received_at_ms`, millisecond resolution), and the
+/// timestamp of a record the runtime stamps itself as it appends it. Any
+/// other record gives no sample.
+fn committed_at_ns(record: &Record) -> Option<i64> {
+    if let Some(received_at_ms) = record
+        .metadata
+        .get(engine_core::lease_fence::META_FENCE_RECEIVED_AT_MS)
+    {
+        return received_at_ms
+            .parse::<i64>()
+            .ok()
+            .map(|ms| ms.saturating_mul(1_000_000));
+    }
+    RUNTIME_STAMPED_EVENT_TYPES
+        .contains(&record.event_type.as_str())
+        .then_some(record.timestamp_ns)
+}
+
+/// Milliseconds from a record's commit to `applied_at_ns`, when this node's
+/// processor committed its projection. On the leader this is the quorum
+/// round trip plus the wait in the processor's queue plus the apply; on a
+/// follower it adds the time to learn of the commit.
+fn commit_to_apply_ms(record: &Record, applied_at_ns: i64) -> Option<f64> {
+    span_ms(committed_at_ns(record)?, applied_at_ns)
+}
+
+/// Which reaction-time samples one applied record may give.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReactionSampling {
+    /// The commit-to-apply `role` label, or no sample.
+    pub commit_to_apply_role: Option<&'static str>,
+    /// Whether this node records a resume sample the record completes.
+    pub resume: bool,
+}
+
+/// Decide the samples for a record at local offset `record_offset`.
+///
+/// Startup replay applies records committed long ago, so it gives no sample.
+/// A node counts as the leader for a record only if it led the partition
+/// when the record was committed: from `led_from_offset`, the committed tail
+/// when this node took the lead. A new leader catching up on records the old
+/// leader committed applies them as a follower would, so they carry
+/// `role="follower"`. A resume sample is the same on every replica, so only
+/// the leader of its `run.assigned` records it, which keeps an election from
+/// recording it twice. Around an election it is approximate: a deposed
+/// leader that hasn't heard yet may still record a few.
+pub(crate) fn reaction_sampling(
+    side_effects_enabled: bool,
+    is_leader: bool,
+    record_offset: u64,
+    led_from_offset: Option<u64>,
+) -> ReactionSampling {
+    if !side_effects_enabled {
+        return ReactionSampling {
+            commit_to_apply_role: None,
+            resume: false,
+        };
+    }
+    let leads = is_leader && led_from_offset.is_some_and(|from| record_offset >= from);
+    ReactionSampling {
+        commit_to_apply_role: Some(if leads { "leader" } else { "follower" }),
+        resume: leads,
+    }
+}
+
+/// Record `agnt5.runtime.processor.commit_to_apply.duration_ms` for a record
+/// whose projection this node committed at `applied_at_ns`.
+pub(crate) fn record_commit_to_apply(
+    record: &Record,
+    partition_id: u32,
+    role: &'static str,
+    applied_at_ns: i64,
+) {
+    let Some(duration_ms) = commit_to_apply_ms(record, applied_at_ns) else {
+        return;
+    };
+    processor_metrics().processor_commit_to_apply_ms.record(
+        duration_ms,
+        &[
+            KeyValue::new("role", role),
+            KeyValue::new("partition_id", partition_id as i64),
+        ],
+    );
+}
+
+/// Record `agnt5.runtime.run.resume.event_to_assignment.duration_ms` for one
+/// suspended run that reached a worker again.
+pub(crate) fn record_resume_event_to_assignment(sample: crate::resume_latency::ResumeSample) {
+    processor_metrics()
+        .run_resume_event_to_assignment_ms
+        .record(
+            sample.duration_ms,
+            &[KeyValue::new("cause", sample.cause.as_label())],
+        );
+}
+
+/// Report how many waits a partition's resume tracker holds, and how many it
+/// couldn't take because it was full.
+pub(crate) fn record_resume_tracker(partition_id: u32, tracked: usize, skipped: u64) {
+    let attrs = [KeyValue::new("partition_id", partition_id as i64)];
+    let metrics = processor_metrics();
+    metrics
+        .run_resume_tracked_waits
+        .record(tracked as u64, &attrs);
+    if skipped > 0 {
+        metrics.run_resume_untracked_waits.add(skipped, &attrs);
     }
 }
 
@@ -471,6 +611,154 @@ pub fn record_terminal_supervisor_action(partition_id: u32, outcome: &str, resul
     );
 }
 
+/// The instance obligations on a partition, seen by one supervisor pass.
+pub fn record_instance_obligations(partition_id: u32, count: usize) {
+    processor_metrics().instance_obligations.record(
+        count as u64,
+        &[KeyValue::new("partition_id", partition_id as i64)],
+    );
+}
+
+/// The runs waiting on a partition's instances, which the instance doesn't
+/// count as active.
+pub fn record_instance_waiting_runs(partition_id: u32, count: u64) {
+    processor_metrics()
+        .instance_waiting_runs
+        .record(count, &[KeyValue::new("partition_id", partition_id as i64)]);
+}
+
+/// A run that started waiting but stayed its instance's active run, because
+/// the instance's waiting runs were at their limit.
+pub fn record_instance_wait_kept_active(partition_id: u32) {
+    processor_metrics()
+        .instance_wait_kept_active
+        .add(1, &[KeyValue::new("partition_id", partition_id as i64)]);
+}
+
+/// Events a run's end put in its instance's dead-letter queue, by why.
+pub fn record_instance_dead_lettered(partition_id: u32, reason: &'static str, events: u64) {
+    processor_metrics().instance_dead_lettered.add(
+        events,
+        &[
+            KeyValue::new("partition_id", partition_id as i64),
+            KeyValue::new("reason", reason),
+        ],
+    );
+}
+
+/// One decision the instance supervisor took. `kind` is start, resume or
+/// hold; `result` is appended, deduplicated, waiting, skipped (a resume that
+/// couldn't be made this pass) or error.
+pub fn record_instance_decision(
+    partition_id: u32,
+    kind: &'static str,
+    result: &'static str,
+    delay_ms: Option<i64>,
+) {
+    let metrics = processor_metrics();
+    metrics.instance_decisions.add(
+        1,
+        &[
+            KeyValue::new("partition_id", partition_id as i64),
+            KeyValue::new("kind", kind),
+            KeyValue::new("result", result),
+        ],
+    );
+    if let Some(delay_ms) = delay_ms {
+        metrics
+            .instance_decision_delay_ms
+            .record(delay_ms.max(0) as f64, &[KeyValue::new("kind", kind)]);
+    }
+}
+
+/// A start or resume checked as it was applied.
+pub fn record_instance_decision_applied(
+    partition_id: u32,
+    kind: &'static str,
+    outcome: &'static str,
+) {
+    processor_metrics().instance_decisions_applied.add(
+        1,
+        &[
+            KeyValue::new("partition_id", partition_id as i64),
+            KeyValue::new("kind", kind),
+            KeyValue::new("outcome", outcome),
+        ],
+    );
+}
+
+/// A journal record the instance projection refused to fold.
+pub fn record_instance_change_refused(partition_id: u32, change: &'static str) {
+    processor_metrics().instance_changes_refused.add(
+        1,
+        &[
+            KeyValue::new("partition_id", partition_id as i64),
+            KeyValue::new("change", change),
+        ],
+    );
+}
+
+/// Appends the instance guard refused since the last report.
+pub fn record_instance_guard_refusals(count: u64) {
+    if count > 0 {
+        processor_metrics().instance_guard_refusals.add(count, &[]);
+    }
+}
+
+/// A start the leader held back because it couldn't look up the environment's
+/// current deployment. The next pass tries again.
+pub fn record_instance_start_deployment_unresolved(partition_id: u32) {
+    processor_metrics()
+        .instance_start_deployment_unresolved
+        .add(1, &[KeyValue::new("partition_id", partition_id as i64)]);
+}
+
+/// A start the leader held back because the environment's current deployment
+/// doesn't serve the agent's instances. The events wait for one that does.
+pub fn record_instance_start_agent_not_served(partition_id: u32) {
+    processor_metrics()
+        .instance_start_agent_not_served
+        .add(1, &[KeyValue::new("partition_id", partition_id as i64)]);
+}
+
+/// A start on a deployment its call chose, held back because the control
+/// plane couldn't pin that deployment in time. The next pass tries again.
+pub fn record_instance_start_pin_unavailable(partition_id: u32) {
+    processor_metrics()
+        .instance_start_pin_unavailable
+        .add(1, &[KeyValue::new("partition_id", partition_id as i64)]);
+}
+
+/// A start on a deployment its call chose that the control plane refused to
+/// pin, because that deployment is gone or retired in a way a run can't undo.
+/// The run starts on it unpinned.
+pub fn record_instance_start_pin_refused(partition_id: u32) {
+    processor_metrics()
+        .instance_start_pin_refused
+        .add(1, &[KeyValue::new("partition_id", partition_id as i64)]);
+}
+
+/// A resume the leader held back because the control plane refused to restore
+/// the deployment the run waited on. The request stays pending.
+pub fn record_instance_resume_deployment_refused(partition_id: u32) {
+    processor_metrics()
+        .instance_resume_deployment_refused
+        .add(1, &[KeyValue::new("partition_id", partition_id as i64)]);
+}
+
+/// An instance the leader left as it is for one pass, because its project has
+/// agent instances off (`feature_off`) or the setting couldn't be read
+/// (`feature_unknown`).
+pub fn record_instance_held(partition_id: u32, reason: &'static str) {
+    processor_metrics().instance_held.add(
+        1,
+        &[
+            KeyValue::new("partition_id", partition_id as i64),
+            KeyValue::new("reason", reason),
+        ],
+    );
+}
+
 /// Record a durable activation transition only after its projection commit
 /// succeeds. The transition label is a closed set from the V1 contract.
 pub fn record_activation_journal_event(record: &Record, partition_id: u32) {
@@ -528,15 +816,21 @@ pub fn record_billing_count_lag(partition_id: u32, lag_seconds: f64) {
     );
 }
 
-pub fn record_timer_backlog(due: u64, oldest_overdue_age_ms: u64, batch_saturated: bool) {
+pub fn record_timer_backlog(
+    partition_id: u32,
+    due: u64,
+    oldest_overdue_age_ms: u64,
+    batch_saturated: bool,
+) {
     let metrics = processor_metrics();
-    metrics.timer_due.record(due, &[]);
+    let labels = [KeyValue::new("partition_id", partition_id as i64)];
+    metrics.timer_due.record(due, &labels);
     metrics
         .timer_oldest_overdue_age_ms
-        .record(oldest_overdue_age_ms, &[]);
+        .record(oldest_overdue_age_ms, &labels);
     metrics
         .timer_batch_saturated
-        .record(u64::from(batch_saturated), &[]);
+        .record(u64::from(batch_saturated), &labels);
 }
 
 /// The transition label comes from the record envelope, gated on the
@@ -571,10 +865,14 @@ fn terminal_supervisor_outcome_label(outcome: &str) -> &'static str {
         "reserve_dispatch_timeout" => "reserve_dispatch_timeout",
         "reserve_attempts_exhausted" => "reserve_attempts_exhausted",
         "reserve_stranded" => "reserve_stranded",
+        "reserve_run_time_limit" => "reserve_run_time_limit",
+        "reserve_run_cost_cap" => "reserve_run_cost_cap",
         "cancelled" => "cancelled",
         "timeout" => "timeout",
         "attempts_exhausted" => "attempts_exhausted",
         "stranded" => "stranded",
+        "run_time_limit" => "run_time_limit",
+        "run_cost_cap" => "run_cost_cap",
         _ => "unknown",
     }
 }
@@ -690,20 +988,7 @@ fn dispatch_wait_labels(
 }
 
 fn elapsed_since_timestamp_ms(timestamp_ns: i64) -> Option<f64> {
-    if timestamp_ns <= 0 {
-        return None;
-    }
-
-    let now_ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_nanos() as i128;
-    let elapsed_ns = now_ns.saturating_sub(timestamp_ns as i128);
-    if elapsed_ns < 0 {
-        return None;
-    }
-
-    Some(elapsed_ns as f64 / 1_000_000.0)
+    span_ms(timestamp_ns, crate::now_unix_ns())
 }
 
 fn event_type_label(event_type: &str) -> &'static str {
@@ -961,7 +1246,14 @@ fn run_lifecycle_stage(event_type: &str) -> Option<&'static str> {
 pub fn processor_metrics() -> &'static ProcessorMetrics {
     static METRICS: OnceLock<ProcessorMetrics> = OnceLock::new();
     METRICS.get_or_init(|| {
-        let meter = opentelemetry::global::meter("agnt5.runtime");
+        ProcessorMetrics::with_meter(&opentelemetry::global::meter("agnt5.runtime"))
+    })
+}
+
+impl ProcessorMetrics {
+    /// Builds the instruments on `meter`. Tests pass a private provider's
+    /// meter to read what the instruments export without the global one.
+    fn with_meter(meter: &Meter) -> Self {
         ProcessorMetrics {
             s3_flush_duration: meter
                 .f64_histogram("agnt5.runtime.s3.flush.duration_ms")
@@ -1014,16 +1306,51 @@ pub fn processor_metrics() -> &'static ProcessorMetrics {
             processor_lag: meter
                 .u64_gauge("agnt5.runtime.processor.lag")
                 .with_description(
-                    "Records in the partition's segment the processor has not applied yet, \
-                     sampled every 10 seconds",
+                    "Committed records in the partition's segment the processor has not \
+                     applied yet, sampled every 10 seconds",
                 )
                 .build(),
             processor_lag_seconds: meter
                 .u64_gauge("agnt5.runtime.processor.lag.seconds")
                 .with_description(
-                    "Wall-clock seconds the processor is behind the segment tail, sampled \
+                    "Wall-clock seconds the processor is behind the committed tail, sampled \
                      every 10 seconds: zero when caught up, otherwise the age of the newest \
                      applied record. Easier to alert on than the records-behind variant.",
+                )
+                .build(),
+            processor_commit_to_apply_ms: meter
+                .f64_histogram("agnt5.runtime.processor.commit_to_apply.duration_ms")
+                .with_description(
+                    "Per applied record the runtime stamped itself or received fenced from a \
+                     worker: from that stamp, taken just before the commit, to this node's \
+                     processor committing its projection. `role` is leader when this node led \
+                     the partition as the record was committed, else follower.",
+                )
+                .with_unit("ms")
+                .with_boundaries(engine_proto::buckets::reaction_latency_ms())
+                .build(),
+            run_resume_event_to_assignment_ms: meter
+                .f64_histogram("agnt5.runtime.run.resume.event_to_assignment.duration_ms")
+                .with_description(
+                    "Per resumed run, recorded by the partition leader: from the timestamp of \
+                     the record that woke the suspended run to the timestamp of the run.assigned \
+                     that handed it to a worker. `cause` is signal, timer, child or other.",
+                )
+                .with_unit("ms")
+                .with_boundaries(engine_proto::buckets::resume_latency_ms())
+                .build(),
+            run_resume_tracked_waits: meter
+                .u64_gauge("agnt5.runtime.run.resume.tracked_waits")
+                .with_description(
+                    "Suspended runs a partition processor is timing from wake to assignment, \
+                     sampled every minute.",
+                )
+                .build(),
+            run_resume_untracked_waits: meter
+                .u64_counter("agnt5.runtime.run.resume.untracked_waits")
+                .with_description(
+                    "Waits a partition processor did not time because its resume tracker \
+                     was full; they give no resume sample.",
                 )
                 .build(),
             projection_duration_ms: meter
@@ -1129,6 +1456,115 @@ pub fn processor_metrics() -> &'static ProcessorMetrics {
                     "Recovery actions appended by the partition-owned terminal supervisor.",
                 )
                 .build(),
+            instance_obligations: meter
+                .u64_gauge("agnt5.runtime.instance.obligations")
+                .with_description(
+                    "Agent instances on the partition waiting for their leader to decide a start, \
+                     resume or hold, as of the instance supervisor's last pass. Instances of a \
+                     project with agent instances off wait on purpose and aren't counted.",
+                )
+                .build(),
+            instance_waiting_runs: meter
+                .u64_gauge("agnt5.runtime.instance.waiting_runs")
+                .with_description(
+                    "Runs waiting for a signal on the partition's agent instances without \
+                     holding them, as of the leader's last count.",
+                )
+                .build(),
+            instance_wait_kept_active: meter
+                .u64_counter("agnt5.runtime.instance.wait_kept_active")
+                .with_description(
+                    "Runs that started waiting but stayed their instance's active run, because \
+                     its waiting runs were at their limit or a resume already stood.",
+                )
+                .build(),
+            instance_dead_lettered: meter
+                .u64_counter("agnt5.runtime.instance.dead_lettered")
+                .with_description(
+                    "Events put in their instance's dead-letter queue when their run failed for \
+                     good or a run limit ended it, by reason.",
+                )
+                .build(),
+            instance_decisions: meter
+                .u64_counter("agnt5.runtime.instance.decisions")
+                .with_description(
+                    "Decisions the instance supervisor appended (start, resume, hold), by result.",
+                )
+                .build(),
+            instance_decision_delay_ms: meter
+                .f64_histogram("agnt5.runtime.instance.decision_delay_ms")
+                .with_description(
+                    "From the record that made an agent instance need a decision to the \
+                     supervisor's append of it: the start delay of an instance's next run.",
+                )
+                .with_unit("ms")
+                .with_boundaries(engine_proto::buckets::dispatch_latency_ms())
+                .build(),
+            instance_decisions_applied: meter
+                .u64_counter("agnt5.runtime.instance.decisions_applied")
+                .with_description(
+                    "Instance starts and resumes checked as they were applied, by outcome: \
+                     accepted, deferred (a waiting run's resume that waits for the active \
+                     run to end), rejected, stale or invalid.",
+                )
+                .build(),
+            instance_changes_refused: meter
+                .u64_counter("agnt5.runtime.instance.changes_refused")
+                .with_description(
+                    "Journal records the instance projection refused to fold, such as an item for \
+                     a full inbox. The record stays in the journal and changes nothing.",
+                )
+                .build(),
+            instance_guard_refusals: meter
+                .u64_counter("agnt5.runtime.instance.guard_refusals")
+                .with_description(
+                    "Appends refused because they would start, resume or hold an instance's run \
+                     without its leader's decision.",
+                )
+                .build(),
+            instance_start_deployment_unresolved: meter
+                .u64_counter("agnt5.runtime.instance.start_deployment_unresolved")
+                .with_description(
+                    "Agent instance starts held back because the environment's current \
+                     deployment couldn't be looked up; the leader tries again next pass.",
+                )
+                .build(),
+            instance_start_agent_not_served: meter
+                .u64_counter("agnt5.runtime.instance.start_agent_not_served")
+                .with_description(
+                    "Agent instance starts held back because the environment's current \
+                     deployment doesn't serve the agent's instances; its events wait.",
+                )
+                .build(),
+            instance_start_pin_unavailable: meter
+                .u64_counter("agnt5.runtime.instance.start_pin_unavailable")
+                .with_description(
+                    "Agent instance starts on a chosen deployment held back because the \
+                     control plane couldn't pin it in time; the leader tries again next pass.",
+                )
+                .build(),
+            instance_start_pin_refused: meter
+                .u64_counter("agnt5.runtime.instance.start_pin_refused")
+                .with_description(
+                    "Agent instance starts on a chosen deployment the control plane refused \
+                     to pin, because it is gone or retired for good; the run starts unpinned.",
+                )
+                .build(),
+            instance_resume_deployment_refused: meter
+                .u64_counter("agnt5.runtime.instance.resume_deployment_refused")
+                .with_description(
+                    "Agent instance resumes held back because the deployment the run waited \
+                     on was stopped or deleted; the request stays pending.",
+                )
+                .build(),
+            instance_held: meter
+                .u64_counter("agnt5.runtime.instance.held")
+                .with_description(
+                    "Agent instances the leader left as they are for one pass, by reason: \
+                     feature_off (the project has agent instances off) or feature_unknown \
+                     (the setting couldn't be read). Their work waits in them.",
+                )
+                .build(),
             activation_journal_events: meter
                 .u64_counter("agnt5.runtime.activation.journal_events")
                 .with_description(
@@ -1197,7 +1633,7 @@ pub fn processor_metrics() -> &'static ProcessorMetrics {
                     "Durable PULL latency from run submission to accepted run.started.",
                 )
                 .with_unit("ms")
-                .with_boundaries(engine_proto::buckets::slow_latency_ms())
+                .with_boundaries(engine_proto::buckets::dispatch_latency_ms())
                 .build(),
             pull_queue_to_projection_ms: meter
                 .f64_histogram("agnt5.runtime.pull.queue_to_projection.duration_ms")
@@ -1205,7 +1641,7 @@ pub fn processor_metrics() -> &'static ProcessorMetrics {
                     "PULL latency from the run.queued timestamp to committed pending projection.",
                 )
                 .with_unit("ms")
-                .with_boundaries(engine_proto::buckets::slow_latency_ms())
+                .with_boundaries(engine_proto::buckets::dispatch_latency_ms())
                 .build(),
             pull_queue_to_assignment_ms: meter
                 .f64_histogram("agnt5.runtime.pull.queue_to_assignment.duration_ms")
@@ -1213,7 +1649,7 @@ pub fn processor_metrics() -> &'static ProcessorMetrics {
                     "PULL latency from the run.queued timestamp to construction of run.assigned.",
                 )
                 .with_unit("ms")
-                .with_boundaries(engine_proto::buckets::slow_latency_ms())
+                .with_boundaries(engine_proto::buckets::dispatch_latency_ms())
                 .build(),
             pull_assignment_to_start_ms: meter
                 .f64_histogram("agnt5.runtime.pull.assignment_to_start.duration_ms")
@@ -1221,7 +1657,7 @@ pub fn processor_metrics() -> &'static ProcessorMetrics {
                     "PULL latency from the run.assigned timestamp to accepted run.started.",
                 )
                 .with_unit("ms")
-                .with_boundaries(engine_proto::buckets::slow_latency_ms())
+                .with_boundaries(engine_proto::buckets::dispatch_latency_ms())
                 .build(),
             pull_terminalization_ms: meter
                 .f64_histogram("agnt5.runtime.pull.terminalization.duration_ms")
@@ -1246,7 +1682,7 @@ pub fn processor_metrics() -> &'static ProcessorMetrics {
                      processor-orchestrator dispatch acceptance or failure.",
                 )
                 .with_unit("ms")
-                .with_boundaries(engine_proto::buckets::slow_latency_ms())
+                .with_boundaries(engine_proto::buckets::dispatch_latency_ms())
                 .build(),
             dispatch_channel_send_wait_ms: meter
                 .f64_histogram("agnt5.runtime.processor.dispatch.channel_send_wait_ms")
@@ -1264,7 +1700,7 @@ pub fn processor_metrics() -> &'static ProcessorMetrics {
                      after the dispatch envelope has been accepted by the channel.",
                 )
                 .with_unit("ms")
-                .with_boundaries(engine_proto::buckets::slow_latency_ms())
+                .with_boundaries(engine_proto::buckets::dispatch_latency_ms())
                 .build(),
             dispatch_assigned_append_ms: meter
                 .f64_histogram("agnt5.runtime.processor.dispatch.assigned_append_ms")
@@ -1371,6 +1807,12 @@ pub fn processor_metrics() -> &'static ProcessorMetrics {
                     "Obsolete parents past their grace period and waiting for GC, across all partitions, as of partition 0's last pass.",
                 )
                 .build(),
+            query_archive_gc_held_segments: meter
+                .u64_gauge("agnt5.runtime.query_archive.gc.held_segments")
+                .with_description(
+                    "Segments past their grace period that GC keeps because a suppressed compaction child it leaves admitted still needs them, as of partition 0's last pass. Not counted in gc.due_segments.",
+                )
+                .build(),
             query_archive_gc_lag_ms: meter
                 .u64_gauge("agnt5.runtime.query_archive.gc.lag_ms")
                 .with_description(
@@ -1444,7 +1886,7 @@ pub fn processor_metrics() -> &'static ProcessorMetrics {
                     "Age of a durable dispatch outbox row when the drainer starts dispatching it.",
                 )
                 .with_unit("ms")
-                .with_boundaries(engine_proto::buckets::slow_latency_ms())
+                .with_boundaries(engine_proto::buckets::dispatch_latency_ms())
                 .build(),
             dispatch_outbox_insert_to_spawn_ms: meter
                 .f64_histogram("agnt5.runtime.dispatch_outbox.insert_to_spawn_ms")
@@ -1453,7 +1895,7 @@ pub fn processor_metrics() -> &'static ProcessorMetrics {
                      starting dispatch. Excludes gateway-to-projection lag.",
                 )
                 .with_unit("ms")
-                .with_boundaries(engine_proto::buckets::slow_latency_ms())
+                .with_boundaries(engine_proto::buckets::dispatch_latency_ms())
                 .build(),
             dispatch_outbox_guardrail_events: meter
                 .u64_counter("agnt5.runtime.dispatch_outbox.guardrail.events")
@@ -1592,7 +2034,7 @@ pub fn processor_metrics() -> &'static ProcessorMetrics {
                 .with_boundaries(engine_proto::buckets::slow_latency_ms())
                 .build(),
         }
-    })
+    }
 }
 
 pub struct ProcessorMetrics {
@@ -1605,6 +2047,10 @@ pub struct ProcessorMetrics {
     pub s3_flush_batch_size: Histogram<u64>,
     pub processor_lag: Gauge<u64>,
     pub processor_lag_seconds: Gauge<u64>,
+    pub processor_commit_to_apply_ms: Histogram<f64>,
+    pub run_resume_event_to_assignment_ms: Histogram<f64>,
+    pub run_resume_tracked_waits: Gauge<u64>,
+    pub run_resume_untracked_waits: Counter<u64>,
     pub projection_duration_ms: Histogram<f64>,
     pub record_stage_duration_ms: Histogram<f64>,
     pub record_store_ops: Histogram<u64>,
@@ -1620,6 +2066,21 @@ pub struct ProcessorMetrics {
     pub terminal_obligations_observed: Counter<u64>,
     pub terminal_obligation_age_ms: Histogram<f64>,
     pub terminal_supervisor_actions: Counter<u64>,
+    pub instance_obligations: Gauge<u64>,
+    pub instance_waiting_runs: Gauge<u64>,
+    pub instance_wait_kept_active: Counter<u64>,
+    pub instance_dead_lettered: Counter<u64>,
+    pub instance_decisions: Counter<u64>,
+    pub instance_decision_delay_ms: Histogram<f64>,
+    pub instance_decisions_applied: Counter<u64>,
+    pub instance_changes_refused: Counter<u64>,
+    pub instance_guard_refusals: Counter<u64>,
+    pub instance_start_deployment_unresolved: Counter<u64>,
+    pub instance_start_agent_not_served: Counter<u64>,
+    pub instance_start_pin_unavailable: Counter<u64>,
+    pub instance_start_pin_refused: Counter<u64>,
+    pub instance_resume_deployment_refused: Counter<u64>,
+    pub instance_held: Counter<u64>,
     pub activation_journal_events: Counter<u64>,
     pub billing_unmetered_steps: Counter<u64>,
     pub billing_requests: Counter<u64>,
@@ -1655,6 +2116,7 @@ pub struct ProcessorMetrics {
     pub query_archive_gc_runs: Counter<u64>,
     pub query_archive_gc_retired_segments: Counter<u64>,
     pub query_archive_gc_due_segments: Gauge<u64>,
+    pub query_archive_gc_held_segments: Gauge<u64>,
     pub query_archive_gc_lag_ms: Gauge<u64>,
     pub dispatch_outbox_depth: Gauge<u64>,
     pub dispatch_outbox_oldest_entry_age_ms: Gauge<u64>,
@@ -1689,12 +2151,275 @@ pub struct ProcessorMetrics {
 #[cfg(test)]
 mod tests {
     use super::{
-        activation_transition_label, event_type_label, pull_hotpath_durations,
-        run_component_type_label, run_deployment_label, run_lifecycle_stage,
+        activation_transition_label, commit_to_apply_ms, event_type_label, pull_hotpath_durations,
+        reaction_sampling, run_component_type_label, run_deployment_label, run_lifecycle_stage,
+        span_ms, ReactionSampling,
     };
     use bytes::Bytes;
     use engine_core::types::{Offset, Record};
     use std::collections::HashMap;
+
+    #[test]
+    fn reaction_histograms_export_their_bucket_sets() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+        };
+
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let metrics = super::ProcessorMetrics::with_meter(&provider.meter("test"));
+        let histograms = [
+            (
+                &metrics.processor_commit_to_apply_ms,
+                "agnt5.runtime.processor.commit_to_apply.duration_ms",
+                engine_proto::buckets::REACTION_LATENCY_MS,
+            ),
+            (
+                &metrics.run_resume_event_to_assignment_ms,
+                "agnt5.runtime.run.resume.event_to_assignment.duration_ms",
+                engine_proto::buckets::RESUME_LATENCY_MS,
+            ),
+        ];
+        for (histogram, _, _) in &histograms {
+            histogram.record(0.3, &[]);
+        }
+        provider.force_flush().unwrap();
+
+        let exports = exporter.get_finished_metrics().unwrap();
+        for (_, name, expected) in histograms {
+            let bounds: Vec<f64> = exports
+                .iter()
+                .flat_map(|rm| rm.scope_metrics())
+                .flat_map(|scope| scope.metrics())
+                .filter(|metric| metric.name() == name)
+                .find_map(|metric| match metric.data() {
+                    AggregatedMetrics::F64(MetricData::Histogram(histogram)) => {
+                        histogram.data_points().next().map(|p| p.bounds().collect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name} was not exported as a histogram"));
+            assert_eq!(bounds, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn spans_drop_missing_stamps_and_backward_clocks() {
+        assert_eq!(span_ms(1_000_000_000, 1_002_500_000), Some(2.5));
+        assert_eq!(span_ms(1_000_000_000, 1_000_000_000), Some(0.0));
+        assert_eq!(span_ms(1_000_000_000, 999_000_000), None);
+        assert_eq!(span_ms(0, 1_000_000_000), None);
+        assert_eq!(span_ms(1_000_000_000, 0), None);
+    }
+
+    #[test]
+    fn commit_to_apply_times_records_the_runtime_stamps_itself() {
+        for event_type in [
+            "run.assigned",
+            "run.resumed",
+            "signal.received",
+            "timer.fired",
+        ] {
+            let mut record = make_record(event_type);
+            record.timestamp_ns = 1_000_000_000;
+            assert_eq!(
+                commit_to_apply_ms(&record, 1_000_100_000),
+                Some(0.1),
+                "{event_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn commit_to_apply_times_a_fenced_worker_record_from_its_receipt() {
+        let mut record = make_record("run.completed");
+        // The worker's clock said one thing; the service received it later.
+        record.timestamp_ns = 500_000_000;
+        record.metadata.insert(
+            engine_core::lease_fence::META_FENCE_RECEIVED_AT_MS.to_string(),
+            "1000".to_string(),
+        );
+        assert_eq!(commit_to_apply_ms(&record, 1_003_000_000), Some(3.0));
+
+        record.metadata.insert(
+            engine_core::lease_fence::META_FENCE_RECEIVED_AT_MS.to_string(),
+            "x".to_string(),
+        );
+        assert_eq!(commit_to_apply_ms(&record, 1_003_000_000), None);
+    }
+
+    #[test]
+    fn commit_to_apply_skips_records_stamped_by_workers_or_callers() {
+        for event_type in [
+            "run.started",
+            "workflow.step.completed",
+            "event.received",
+            "run.queued",
+            "instance.dead_letter_discarded",
+            "lm.completed",
+        ] {
+            let mut record = make_record(event_type);
+            record.timestamp_ns = 1_000_000_000;
+            assert_eq!(
+                commit_to_apply_ms(&record, 2_000_000_000),
+                None,
+                "{event_type}"
+            );
+        }
+        let mut missing = make_record("timer.fired");
+        missing.timestamp_ns = 0;
+        assert_eq!(commit_to_apply_ms(&missing, 2_000_000_000), None);
+    }
+
+    #[test]
+    fn reaction_sampling_by_replay_and_role() {
+        let none = ReactionSampling {
+            commit_to_apply_role: None,
+            resume: false,
+        };
+        let follower = ReactionSampling {
+            commit_to_apply_role: Some("follower"),
+            resume: false,
+        };
+        let leader = ReactionSampling {
+            commit_to_apply_role: Some("leader"),
+            resume: true,
+        };
+        // Startup replay gives nothing, whatever the role.
+        assert_eq!(reaction_sampling(false, true, 10, Some(0)), none);
+        assert_eq!(reaction_sampling(false, false, 10, None), none);
+        // Live records.
+        assert_eq!(reaction_sampling(true, false, 10, None), follower);
+        assert_eq!(reaction_sampling(true, true, 10, Some(0)), leader);
+        // A new leader catching up on records committed before it led.
+        assert_eq!(reaction_sampling(true, true, 9, Some(10)), follower);
+        assert_eq!(reaction_sampling(true, true, 10, Some(10)), leader);
+    }
+
+    #[test]
+    fn a_follower_promoted_mid_wait_records_the_resume_once() {
+        use crate::resume_latency::{ResumeCause, ResumeLatencyTracker, ResumeStep};
+
+        const MS: i64 = 1_000_000;
+        let t0 = 1_700_000_000_000 * MS;
+        let steps = [
+            (
+                ResumeStep::Woken {
+                    cause: ResumeCause::Timer,
+                    wake_id: 7,
+                },
+                1,
+            ),
+            (
+                ResumeStep::Resumed {
+                    timer_id: Some(7),
+                    signal_id: None,
+                },
+                2,
+            ),
+            (ResumeStep::Assigned, 5),
+        ];
+        // Each replica applies the same records; the old leader is deposed
+        // after offset 3 and this node leads from offset 4.
+        let mut recorded = Vec::new();
+        for (is_leader_from, led_from) in [(0, Some(0)), (4, Some(4))] {
+            let mut tracker = ResumeLatencyTracker::default();
+            for (step, offset) in steps {
+                let old_leader = led_from == Some(0);
+                let is_leader = if old_leader {
+                    offset < 4
+                } else {
+                    offset >= is_leader_from
+                };
+                let sampling = reaction_sampling(true, is_leader, offset, led_from);
+                let sample = tracker.observe("run-1", step, t0 + offset as i64 * MS, t0);
+                if let (true, Some(sample)) = (sampling.resume, sample) {
+                    recorded.push(sample);
+                }
+            }
+        }
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].cause, ResumeCause::Timer);
+        assert_eq!(recorded[0].duration_ms, 4.0);
+    }
+
+    #[test]
+    fn dispatch_stage_histograms_resolve_milliseconds() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+        };
+
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let metrics = super::ProcessorMetrics::with_meter(&provider.meter("test"));
+        let dispatch_stages = [
+            (
+                &metrics.pull_queue_to_start_ms,
+                "agnt5.runtime.pull.queue_to_start.duration_ms",
+            ),
+            (
+                &metrics.pull_queue_to_projection_ms,
+                "agnt5.runtime.pull.queue_to_projection.duration_ms",
+            ),
+            (
+                &metrics.pull_queue_to_assignment_ms,
+                "agnt5.runtime.pull.queue_to_assignment.duration_ms",
+            ),
+            (
+                &metrics.pull_assignment_to_start_ms,
+                "agnt5.runtime.pull.assignment_to_start.duration_ms",
+            ),
+            (
+                &metrics.orchestrator_queue_to_dispatch_ms,
+                "agnt5.runtime.processor.orchestrator.queue_to_dispatch_ms",
+            ),
+            (
+                &metrics.dispatch_ack_wait_ms,
+                "agnt5.runtime.processor.dispatch.ack_wait_ms",
+            ),
+            (
+                &metrics.dispatch_outbox_row_age_at_spawn_ms,
+                "agnt5.runtime.dispatch_outbox.row_age_at_spawn_ms",
+            ),
+            (
+                &metrics.dispatch_outbox_insert_to_spawn_ms,
+                "agnt5.runtime.dispatch_outbox.insert_to_spawn_ms",
+            ),
+            (
+                &metrics.instance_decision_delay_ms,
+                "agnt5.runtime.instance.decision_delay_ms",
+            ),
+        ];
+        for (histogram, _) in &dispatch_stages {
+            histogram.record(7.0, &[]);
+        }
+        provider.force_flush().unwrap();
+
+        let exports = exporter.get_finished_metrics().unwrap();
+        for (_, name) in dispatch_stages {
+            let bounds: Vec<f64> = exports
+                .iter()
+                .flat_map(|rm| rm.scope_metrics())
+                .flat_map(|scope| scope.metrics())
+                .filter(|metric| metric.name() == name)
+                .find_map(|metric| match metric.data() {
+                    AggregatedMetrics::F64(MetricData::Histogram(histogram)) => {
+                        histogram.data_points().next().map(|p| p.bounds().collect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name} was not exported as a histogram"));
+            assert_eq!(bounds, engine_proto::buckets::DISPATCH_LATENCY_MS, "{name}");
+        }
+    }
 
     #[test]
     fn pull_hotpath_durations_use_durable_event_timestamps() {

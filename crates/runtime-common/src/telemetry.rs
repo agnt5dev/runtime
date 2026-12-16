@@ -22,12 +22,80 @@ use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_sdk::Resource;
 use tracing::info;
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
 /// Stored globally so `shutdown()` can flush the batch log processor.
 static LOG_PROVIDER: OnceLock<SdkLoggerProvider> = OnceLock::new();
+static METER_PROVIDER: OnceLock<SdkMeterProvider> = OnceLock::new();
+
+/// Console filter when `RUST_LOG` is unset.
+const DEFAULT_CONSOLE_FILTER: &str = "info";
+
+/// OTLP span filter when `OTEL_SPAN_FILTER` is unset. Silences h2/hyper/tonic/
+/// tower transport spans so we don't export ~177K spans/sec of HTTP/2
+/// frame-level noise to the trace backend.
+const DEFAULT_OTEL_SPAN_FILTER: &str =
+    "info,h2=error,hyper=error,tonic=warn,tower=warn,h2::proto=off,h2::codec=off";
+
+/// OTLP log filter when `OTEL_LOG_FILTER` is unset: info and above, with the
+/// noisy transport crates turned down.
+const DEFAULT_OTEL_LOG_FILTER: &str = "info,h2=error,hyper=error,tonic=warn,tower=warn";
+
+/// Build the Sentry tracing layer, limited to the levels Sentry uses.
+///
+/// Errors become Sentry events; warnings and info become breadcrumbs attached
+/// to the next captured event. Nothing below info is used, and Sentry's own
+/// span filter also stops at info. The layer is a no-op when the Sentry hub
+/// has no client (see [`init_sentry`]).
+///
+/// The level filter matters for the whole process, not only for Sentry. A
+/// layer without a filter asks `tracing` for every callsite. Next to layers
+/// that carry their own filters, that switches on the trace-level spans inside
+/// h2, hyper and tonic, and every RPC then pays to create and look them up.
+fn sentry_layer<S>() -> impl Layer<S>
+where
+    S: tracing::Subscriber + for<'span> LookupSpan<'span>,
+{
+    sentry_tracing::layer()
+        .event_filter(|md| match *md.level() {
+            tracing::Level::ERROR => sentry_tracing::EventFilter::Event,
+            tracing::Level::WARN | tracing::Level::INFO => sentry_tracing::EventFilter::Breadcrumb,
+            _ => sentry_tracing::EventFilter::Ignore,
+        })
+        .with_filter(LevelFilter::INFO)
+}
+
+/// Assemble the subscriber `init` installs when OTLP export is on.
+///
+/// Kept apart from `init` so tests can build the exact same layer stack with
+/// providers that export nothing.
+///
+/// Every layer here carries its own filter, so a callsite that no layer wants
+/// is switched off for the whole process. A layer added without a filter
+/// switches every callsite back on.
+fn otlp_subscriber(
+    tracer: opentelemetry_sdk::trace::Tracer,
+    log_provider: &SdkLoggerProvider,
+    console_filter: EnvFilter,
+    otel_span_filter: EnvFilter,
+    otel_log_filter: EnvFilter,
+) -> impl tracing::Subscriber + Send + Sync + 'static {
+    // Bridge tracing events → OTEL logs
+    let log_bridge = OpenTelemetryTracingBridge::new(log_provider);
+
+    // Wire tracing-subscriber → OpenTelemetry
+    let otel_layer = tracing_opentelemetry::layer().with_tracer(tracer);
+
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(console_filter))
+        .with(otel_layer.with_filter(otel_span_filter))
+        .with(log_bridge.with_filter(otel_log_filter))
+        .with(sentry_layer())
+}
 
 /// Initialize tracing + metrics + logs.
 ///
@@ -45,15 +113,13 @@ pub fn init(service_name: &str, service_version: &str, node_id: &str) -> bool {
 
     if endpoint.is_empty() {
         // Console-only mode (still wire Sentry layer; no-op if not initialized).
-        let sentry_layer = sentry_tracing::layer().event_filter(|md| match *md.level() {
-            tracing::Level::ERROR => sentry_tracing::EventFilter::Event,
-            tracing::Level::WARN | tracing::Level::INFO => sentry_tracing::EventFilter::Breadcrumb,
-            _ => sentry_tracing::EventFilter::Ignore,
-        });
         tracing_subscriber::registry()
-            .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+            .with(
+                EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| EnvFilter::new(DEFAULT_CONSOLE_FILTER)),
+            )
             .with(tracing_subscriber::fmt::layer())
-            .with(sentry_layer)
+            .with(sentry_layer())
             .init();
         info!("Telemetry: console-only (OTEL_EXPORTER_OTLP_ENDPOINT not set)");
         return false;
@@ -104,6 +170,7 @@ pub fn init(service_name: &str, service_version: &str, node_id: &str) -> bool {
         .with_reader(metric_reader)
         .build();
 
+    let _ = METER_PROVIDER.set(meter_provider.clone());
     global::set_meter_provider(meter_provider);
 
     // Log provider
@@ -122,50 +189,32 @@ pub fn init(service_name: &str, service_version: &str, node_id: &str) -> bool {
         .set(log_provider)
         .expect("LOG_PROVIDER already initialized");
 
-    // Bridge tracing events → OTEL logs
-    let log_bridge = OpenTelemetryTracingBridge::new(LOG_PROVIDER.get().unwrap());
-
-    // Wire tracing-subscriber → OpenTelemetry
-    let otel_layer = tracing_opentelemetry::layer().with_tracer(tracer);
-
     // Console filter: controlled by RUST_LOG env var
-    let console_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let console_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(DEFAULT_CONSOLE_FILTER));
 
-    // OTEL span filter: silence h2/hyper/tonic/tower transport spans so we don't
-    // export ~177K spans/sec of HTTP/2 frame-level noise to the trace backend.
+    // OTEL span filter: see DEFAULT_OTEL_SPAN_FILTER.
     // Override at runtime via OTEL_SPAN_FILTER (same syntax as RUST_LOG).
-    let otel_span_filter =
-        EnvFilter::try_new(std::env::var("OTEL_SPAN_FILTER").unwrap_or_else(|_| {
-            "info,h2=error,hyper=error,tonic=warn,tower=warn,h2::proto=off,h2::codec=off".into()
-        }))
-        .expect("invalid OTEL_SPAN_FILTER");
+    let otel_span_filter = EnvFilter::try_new(
+        std::env::var("OTEL_SPAN_FILTER").unwrap_or_else(|_| DEFAULT_OTEL_SPAN_FILTER.into()),
+    )
+    .expect("invalid OTEL_SPAN_FILTER");
 
-    // OTEL log filter: export info+ but suppress noisy transport crates.
+    // OTEL log filter: see DEFAULT_OTEL_LOG_FILTER.
     // Override at runtime via OTEL_LOG_FILTER.
     let otel_log_filter = EnvFilter::try_new(
-        std::env::var("OTEL_LOG_FILTER")
-            .unwrap_or_else(|_| "info,h2=error,hyper=error,tonic=warn,tower=warn".into()),
+        std::env::var("OTEL_LOG_FILTER").unwrap_or_else(|_| DEFAULT_OTEL_LOG_FILTER.into()),
     )
     .expect("invalid OTEL_LOG_FILTER");
 
-    // Sentry layer: forwards error-level tracing events as Sentry events and
-    // breadcrumbs (initialized in `init_sentry`; this layer is a no-op if the
-    // Sentry hub has no client). EventFilter::Event upgrades errors to
-    // captures; everything else becomes a breadcrumb attached to the next
-    // captured event.
-    let sentry_layer = sentry_tracing::layer().event_filter(|md| match *md.level() {
-        tracing::Level::ERROR => sentry_tracing::EventFilter::Event,
-        tracing::Level::WARN | tracing::Level::INFO => sentry_tracing::EventFilter::Breadcrumb,
-        _ => sentry_tracing::EventFilter::Ignore,
-    });
-
-    tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_filter(console_filter))
-        .with(otel_layer.with_filter(otel_span_filter))
-        .with(log_bridge.with_filter(otel_log_filter))
-        .with(sentry_layer)
-        .init();
+    otlp_subscriber(
+        tracer,
+        LOG_PROVIDER.get().unwrap(),
+        console_filter,
+        otel_span_filter,
+        otel_log_filter,
+    )
+    .init();
 
     // W3C trace context propagation (matches SDK + platform)
     global::set_text_map_propagator(TraceContextPropagator::new());
@@ -181,6 +230,22 @@ pub fn shutdown() {
     if let Some(lp) = LOG_PROVIDER.get() {
         if let Err(e) = lp.shutdown() {
             eprintln!("Failed to shutdown log provider: {e}");
+        }
+    }
+}
+
+/// Export the metrics and logs recorded so far now, not at the next
+/// periodic export. A process about to exit on a boot failure calls this,
+/// or the counter and the log line that name the failure are lost with it.
+pub fn flush() {
+    if let Some(provider) = METER_PROVIDER.get() {
+        if let Err(e) = provider.force_flush() {
+            eprintln!("Failed to flush metrics: {e}");
+        }
+    }
+    if let Some(provider) = LOG_PROVIDER.get() {
+        if let Err(e) = provider.force_flush() {
+            eprintln!("Failed to flush logs: {e}");
         }
     }
 }
@@ -235,7 +300,7 @@ pub fn capture_gateway_server_error(method: &str, route: &str, status: u16) {
 /// or session credential fields. Digests, offsets, lifecycle fields, and node
 /// identities are sufficient to compare replicas without exporting customer
 /// data to Sentry.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RuntimeDivergenceEvent {
     pub component: &'static str,
     pub divergence_type: String,
@@ -420,7 +485,81 @@ pub fn init_sentry(service_name: &str, environment: &str) -> Option<SentryGuard>
 
 #[cfg(test)]
 mod tests {
-    use super::select_sentry_release;
+    use super::{
+        otlp_subscriber, select_sentry_release, sentry_layer, DEFAULT_CONSOLE_FILTER,
+        DEFAULT_OTEL_LOG_FILTER, DEFAULT_OTEL_SPAN_FILTER,
+    };
+    use opentelemetry::trace::TracerProvider;
+    use opentelemetry_sdk::logs::SdkLoggerProvider;
+    use opentelemetry_sdk::trace::SdkTracerProvider;
+    use tracing::Subscriber;
+    use tracing_subscriber::filter::LevelFilter;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::EnvFilter;
+
+    #[test]
+    fn otlp_subscriber_keeps_debug_and_trace_callsites_off() {
+        // The subscriber `init` installs with OTLP on, with its default
+        // filters, built from providers that have no exporters.
+        let tracer = SdkTracerProvider::builder().build().tracer("test");
+        let log_provider = SdkLoggerProvider::builder().build();
+        let subscriber = otlp_subscriber(
+            tracer,
+            &log_provider,
+            EnvFilter::new(DEFAULT_CONSOLE_FILTER),
+            EnvFilter::new(DEFAULT_OTEL_SPAN_FILTER),
+            EnvFilter::new(DEFAULT_OTEL_LOG_FILTER),
+        );
+
+        assert_eq!(subscriber.max_level_hint(), Some(LevelFilter::INFO));
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracing::trace_span!("transport frame").is_disabled());
+            assert!(tracing::debug_span!("transport poll").is_disabled());
+            assert!(!tracing::info_span!("request").is_disabled());
+        });
+    }
+
+    #[test]
+    fn sentry_layer_alone_wants_info_and_above() {
+        // On its own, so the hint comes from the Sentry layer's filter and
+        // not from a sibling layer.
+        let subscriber = tracing_subscriber::registry().with(sentry_layer());
+
+        assert_eq!(subscriber.max_level_hint(), Some(LevelFilter::INFO));
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracing::debug_span!("transport poll").is_disabled());
+            assert!(!tracing::info_span!("request").is_disabled());
+        });
+    }
+
+    #[test]
+    fn sentry_layer_sends_errors_with_info_and_warn_breadcrumbs() {
+        let events = sentry::test::with_captured_events(|| {
+            let subscriber = tracing_subscriber::registry().with(sentry_layer());
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::debug!("debug detail");
+                tracing::info!("info step");
+                tracing::warn!("warn step");
+                tracing::error!("error happened");
+            });
+        });
+
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.message.as_deref(), Some("error happened"));
+        let breadcrumbs: Vec<_> = event
+            .breadcrumbs
+            .iter()
+            .map(|crumb| (crumb.level, crumb.message.as_deref()))
+            .collect();
+        assert_eq!(
+            breadcrumbs,
+            [
+                (sentry::Level::Info, Some("info step")),
+                (sentry::Level::Warning, Some("warn step")),
+            ]
+        );
+    }
 
     #[test]
     fn explicit_sentry_release_overrides_crate_version() {

@@ -40,6 +40,7 @@ fn decode_worker_session_token(worker_id: &str, token: &str) -> Option<WorkerSes
             .as_ref()
             .map_or_else(default_slot_policy, |claims| claims.to_policy()),
         server_slot_scaling: slot_scaling.is_some(),
+        lease_revocations: payload.lease_revocations,
     })
 }
 
@@ -116,6 +117,9 @@ pub(super) struct WorkerSession {
     // Read only by the hosted runtime's slot scaling.
     #[allow(dead_code)]
     pub(super) server_slot_scaling: bool,
+    /// Whether this session negotiated `lease_revocations_v1`, so its parked
+    /// poll may end early to carry revoked runs.
+    pub(super) lease_revocations: bool,
 }
 
 #[derive(Default)]
@@ -505,6 +509,14 @@ impl PollJobWaiter {
     }
 }
 
+/// The optional protocol features a worker session negotiated, signed into
+/// its token so any edge serving its polls can honor them.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct NegotiatedSessionFeatures {
+    pub(super) server_slot_scaling: bool,
+    pub(super) lease_revocations: bool,
+}
+
 impl WorkerSessionRegistry {
     #[cfg(test)]
     pub(super) fn register(
@@ -521,7 +533,7 @@ impl WorkerSessionRegistry {
             deployment_id,
             slot_policy,
             route_components,
-            false,
+            NegotiatedSessionFeatures::default(),
         )
     }
 
@@ -532,8 +544,12 @@ impl WorkerSessionRegistry {
         deployment_id: String,
         slot_policy: WorkerSlotPolicy,
         route_components: Vec<engine_proto::ComponentRouteSpec>,
-        server_slot_scaling: bool,
+        features: NegotiatedSessionFeatures,
     ) -> (WorkerSession, Option<WorkerSession>) {
+        let NegotiatedSessionFeatures {
+            server_slot_scaling,
+            lease_revocations,
+        } = features;
         let issued_at_ms = now_ms();
         let expires_at_ms = issued_at_ms.saturating_add(DEFAULT_WORKER_SESSION_TTL_MS);
         let routing_id = uuid::Uuid::now_v7().to_string();
@@ -547,6 +563,7 @@ impl WorkerSessionRegistry {
                 expires_at_ms,
                 slot_scaling: server_slot_scaling
                     .then(|| WorkerSessionSlotScalingClaims::from_policy(&slot_policy)),
+                lease_revocations,
             },
             &worker_session_signing_key(),
         )
@@ -563,6 +580,7 @@ impl WorkerSessionRegistry {
             route_components,
             slot_policy,
             server_slot_scaling,
+            lease_revocations,
         };
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let replaced = if let Some(old_id) = inner
@@ -579,6 +597,31 @@ impl WorkerSessionRegistry {
             .by_session
             .insert(session.session_id.clone(), session.clone());
         (session, replaced)
+    }
+
+    /// Whether no session this node knows for `session.worker_id` comes
+    /// after `session` in the worker's session order, and this node has not
+    /// revoked it. Ordered like registration: issuance time, then the
+    /// sortable routing id.
+    pub(super) fn is_newest_known(&self, session: &WorkerSession) -> bool {
+        let now = now_ms();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.revoked_sessions.contains(&session.session_id) {
+            return false;
+        }
+        let Some(active_id) = inner.active_by_worker.get(&session.worker_id) else {
+            return true;
+        };
+        if active_id == &session.session_id {
+            return true;
+        }
+        match inner.by_session.get(active_id) {
+            Some(active) if active.expires_at_ms > now => {
+                (active.issued_at_ms, active.routing_id.as_str())
+                    < (session.issued_at_ms, session.routing_id.as_str())
+            }
+            _ => true,
+        }
     }
 
     pub(super) fn get_current(&self, worker_id: &str, session_id: &str) -> Option<WorkerSession> {
@@ -692,6 +735,7 @@ mod tests {
                 issued_at_ms: now_ms(),
                 expires_at_ms: now_ms().saturating_add(DEFAULT_WORKER_SESSION_TTL_MS),
                 slot_scaling: None,
+                lease_revocations: false,
             },
             &worker_session_signing_key(),
         )
@@ -795,6 +839,7 @@ mod tests {
                 issued_at_ms: old_session.issued_at_ms.saturating_add(1_000),
                 expires_at_ms: now_ms().saturating_add(DEFAULT_WORKER_SESSION_TTL_MS),
                 slot_scaling: None,
+                lease_revocations: false,
             },
             &worker_session_signing_key(),
         )
@@ -854,6 +899,7 @@ mod tests {
                 issued_at_ms: new_session.issued_at_ms,
                 expires_at_ms: now_ms().saturating_add(DEFAULT_WORKER_SESSION_TTL_MS),
                 slot_scaling: None,
+                lease_revocations: false,
             },
             &worker_session_signing_key(),
         )

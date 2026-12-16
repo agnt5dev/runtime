@@ -18,6 +18,37 @@ use crate::error::DataplaneResult;
 /// A stream of records returned by tail/read operations.
 pub type RecordStream = Pin<Box<dyn Stream<Item = DataplaneResult<Record>> + Send>>;
 
+/// A projected run and the records committed after the projection's applied
+/// offset, from [`EngineBackend::get_run_with_unapplied`].
+#[derive(Debug, Default)]
+pub struct ProjectedRun {
+    /// The serialized `Run`, when the run exists.
+    pub run: Option<Vec<u8>>,
+    /// The run's records the projection hasn't applied yet, in journal
+    /// order; `None` when the backend can't tell how far it got.
+    pub unapplied: Option<Vec<Record>>,
+}
+
+impl ProjectedRun {
+    /// Read from a `GetRun` answer to a request that set
+    /// `unapplied_event_types`.
+    pub fn from_response(response: GetRunResponse) -> Self {
+        let run = if response.found {
+            response.run.map(|run| prost::Message::encode_to_vec(&run))
+        } else {
+            None
+        };
+        let unapplied = response.unapplied_included.then(|| {
+            response
+                .unapplied_records
+                .into_iter()
+                .map(Record::from_proto)
+                .collect()
+        });
+        Self { run, unapplied }
+    }
+}
+
 /// Per-record result from an explicitly non-atomic append.
 ///
 /// `Unknown` is deliberately conservative: the backend returned an error, but
@@ -292,6 +323,24 @@ pub trait EngineBackend: Send + Sync + 'static {
     /// Get materialized run state.
     async fn get_run(&self, project_id: &str, run_id: &str) -> DataplaneResult<Option<Vec<u8>>>;
 
+    /// Get materialized run state with the run's records of `event_types`
+    /// that the projection hasn't applied to it yet. A backend that can't
+    /// tell how far the projection got answers `unapplied: None`, and the
+    /// caller reads the run's history instead; that is this default, so a
+    /// backend that doesn't override it stays correct, only slower. A
+    /// wrapper that routes `get_run` must route this too.
+    async fn get_run_with_unapplied(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        _event_types: Vec<String>,
+    ) -> DataplaneResult<ProjectedRun> {
+        Ok(ProjectedRun {
+            run: self.get_run(project_id, run_id).await?,
+            unapplied: None,
+        })
+    }
+
     /// Tail the journal for a specific run (live streaming).
     async fn tail(
         &self,
@@ -322,6 +371,37 @@ pub trait EngineBackend: Send + Sync + 'static {
         data: Vec<u8>,
         version: i64,
     ) -> DataplaneResult<i64>;
+
+    // --- Agent instance state ---
+
+    /// Change an instance's state as the state API's caller. Routed to the
+    /// instance's partition; a conflict or refusal is an answer, not an error.
+    async fn change_instance_state(
+        &self,
+        _req: engine_proto::ChangeInstanceStateRequest,
+    ) -> DataplaneResult<engine_proto::ChangeInstanceStateResponse> {
+        Err(crate::error::DataplaneError::Grpc(
+            tonic::Status::unimplemented("agent instance state is unavailable on this backend"),
+        ))
+    }
+
+    async fn read_instance_state(
+        &self,
+        _req: engine_proto::ReadInstanceStateRequest,
+    ) -> DataplaneResult<engine_proto::ReadInstanceStateResponse> {
+        Err(crate::error::DataplaneError::Grpc(
+            tonic::Status::unimplemented("agent instance state is unavailable on this backend"),
+        ))
+    }
+
+    async fn instance_state_history(
+        &self,
+        _req: engine_proto::InstanceStateHistoryRequest,
+    ) -> DataplaneResult<engine_proto::InstanceStateHistoryResponse> {
+        Err(crate::error::DataplaneError::Grpc(
+            tonic::Status::unimplemented("agent instance state is unavailable on this backend"),
+        ))
+    }
 
     // --- Queries (materialized store + query lake) ---
 
@@ -529,6 +609,54 @@ pub trait CoordinatorBackend: Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_run_reads_unapplied_records_only_when_the_engine_bounded_them() {
+        let run = Run {
+            run_id: "run".into(),
+            ..Default::default()
+        };
+        let resumed = engine_proto::Record {
+            run_id: "run".into(),
+            event_type: "run.resumed".into(),
+            offset: 7,
+            ..Default::default()
+        };
+
+        let bounded = ProjectedRun::from_response(GetRunResponse {
+            run: Some(run.clone()),
+            found: true,
+            unapplied_included: true,
+            unapplied_records: vec![resumed.clone()],
+        });
+        assert_eq!(
+            bounded.run,
+            Some(prost::Message::encode_to_vec(&run)),
+            "the run comes back as the plain read gives it"
+        );
+        let unapplied = bounded.unapplied.expect("bounded records");
+        assert_eq!(unapplied.len(), 1);
+        assert_eq!(unapplied[0].event_type, "run.resumed");
+        assert_eq!(unapplied[0].offset, Offset(7));
+
+        // An engine that couldn't bound them, or predates the field: the
+        // caller reads the run's history, whatever records came along.
+        let unbounded = ProjectedRun::from_response(GetRunResponse {
+            run: Some(run.clone()),
+            found: true,
+            unapplied_included: false,
+            unapplied_records: vec![resumed],
+        });
+        assert!(unbounded.run.is_some());
+        assert!(unbounded.unapplied.is_none());
+
+        let missing = ProjectedRun::from_response(GetRunResponse {
+            run: Some(run),
+            found: false,
+            ..Default::default()
+        });
+        assert!(missing.run.is_none());
+    }
 
     #[test]
     fn non_atomic_outcome_preserves_exact_input_order() {

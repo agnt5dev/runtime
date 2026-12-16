@@ -60,6 +60,39 @@ impl ClaimRegistry {
         }
     }
 
+    /// Like [`Self::try_claim`], but a claim past its timeout is replaced
+    /// without waiting for the reaper. For short reservations whose holder
+    /// never releases them.
+    pub fn try_claim_replacing_expired(
+        &self,
+        key: &str,
+        worker_id: &str,
+        timeout: Duration,
+    ) -> bool {
+        use dashmap::mapref::entry::Entry;
+        let now = Instant::now();
+        let entry = ClaimEntry {
+            worker_id: worker_id.to_string(),
+            claimed_at: now,
+            timeout,
+        };
+        match self.claims.entry(key.to_string()) {
+            Entry::Vacant(vacant) => {
+                vacant.insert(entry);
+                true
+            }
+            Entry::Occupied(mut occupied) => {
+                let held = occupied.get();
+                if now.duration_since(held.claimed_at) > held.timeout {
+                    occupied.insert(entry);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
     /// Release a claim (called on `CompleteJob` or expiry).
     pub fn release(&self, run_id: &str) {
         self.claims.remove(run_id);
@@ -106,6 +139,21 @@ impl ClaimRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reservation_past_its_timeout_is_replaced_without_the_reaper() {
+        let registry = ClaimRegistry::new();
+        let key = "run-alone-worker/project-1/worker-1";
+        assert!(registry.try_claim_replacing_expired(key, "worker-1", Duration::from_secs(60)));
+        assert!(!registry.try_claim_replacing_expired(key, "worker-1", Duration::from_secs(60)));
+
+        registry.release(key);
+        assert!(registry.try_claim_replacing_expired(key, "worker-1", Duration::ZERO));
+        std::thread::sleep(Duration::from_millis(2));
+        // The first reservation has timed out; nothing expired it.
+        assert!(registry.try_claim_replacing_expired(key, "worker-1", Duration::from_secs(60)));
+        assert_eq!(registry.len(), 1);
+    }
 
     #[test]
     fn claim_then_release() {

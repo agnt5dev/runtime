@@ -19,14 +19,15 @@ use engine_proto::{ActivationKind, ActivationStatus, ChildJoinPolicy};
 use prost::Message;
 
 use crate::activation::{
-    self, apply_journal_record, from_engine_record, has_activation_marker,
-    is_unsettled_required_child, state_from_snapshot, ActivationState, Event,
+    self, apply_journal_record, from_engine_record, is_unsettled_required_child,
+    state_from_snapshot, ActivationState, Event,
 };
 use crate::error::{ActivationError, EngineError, EngineResult};
+use crate::journal_contract::ValidatedActivation;
 use crate::lease_fence::{
-    lease_fence, renewed_lease_expiry, LeaseExpiryReason, LeaseFence, RUN_LEASE_EXPIRED_EVENT,
-    RUN_LEASE_RENEWED_EVENT, RUN_META_DISPATCH_GENERATION, RUN_META_LEASE_ATTEMPT,
-    RUN_META_LEASE_SESSION_HASH,
+    lease_fence, renewed_lease_expiry, LeaseExpiryReason, LeaseFence, LeaseFenceKind,
+    RUN_LEASE_EXPIRED_EVENT, RUN_LEASE_RENEWED_EVENT, RUN_META_DISPATCH_GENERATION,
+    RUN_META_LEASE_ATTEMPT, RUN_META_LEASE_SESSION_HASH,
 };
 use crate::routing::partition_for_run;
 use crate::traits::Segment;
@@ -40,8 +41,9 @@ const RUN_LEASE_PREFIX: &[u8] = b"activation-authority/run-lease/v1\0";
 /// The lease entry the index holds for one run. Never deleted once written:
 /// a released lease stays as a tombstone so a late fenced record from that
 /// lease is rejected rather than accepted on the gate alone. An absent entry
-/// means "unindexed" (the assignment predates the retained floor), and the
-/// gate alone decides.
+/// means the index never saw the grant. A live write fenced by such a lease
+/// is refused, since its grant may have been lost with an unsynced tail; an
+/// expiry, and accepted history, still fold, with the gate alone deciding.
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct RunLeaseEntry {
     #[prost(string, tag = "1")]
@@ -80,6 +82,22 @@ pub struct RunLeaseEntry {
     /// Replicas must fence the entire lease fold against their committed prefix.
     #[prost(uint64, optional, tag = "13")]
     pub updated_offset: Option<u64>,
+    /// The run's cost cap in micro-dollars, from its latest assignment. The
+    /// next three fields are the run's spend ledger (`crate::run_spend`): it
+    /// belongs to the run, so every lease transition carries it over. A
+    /// change to the ledger leaves `updated_offset` alone, since that marks
+    /// the lease's own transitions.
+    #[prost(int64, optional, tag = "14")]
+    pub spend_cap_micros: Option<i64>,
+    #[prost(int64, tag = "15")]
+    pub spend_booked_micros: i64,
+    #[prost(message, repeated, tag = "16")]
+    pub spend_open: Vec<crate::run_spend::SpendReservation>,
+    /// Whether the cap refused one of the run's model calls. It is folded
+    /// with the refused call's own record, so a node that holds that record
+    /// knows of the refusal before its projections have applied it.
+    #[prost(bool, tag = "17")]
+    pub spend_cap_refused: bool,
 }
 
 impl RunLeaseEntry {
@@ -124,6 +142,9 @@ pub struct ActivationProbe {
     pub requires_parent_active: bool,
     pub requires_children_settled: bool,
     pub lease_guard: Option<ActivationLeaseGuard>,
+    /// The record's effect on its run's spend ledger: a model call's
+    /// reservation, or the end of a model call.
+    pub spend: Option<crate::run_spend::SpendEffect>,
 }
 
 /// The run lease a worker-driven activation write was validated against. The
@@ -187,6 +208,8 @@ pub struct RunAssignmentProbe {
     pub project_id: String,
     pub run_id: String,
     pub lease: RunLeaseEntry,
+    /// The run cost cap the assignment was stamped with.
+    pub spend_cap_micros: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,7 +252,7 @@ impl AuthorityProbe {
 
     pub fn reads_lease(&self) -> bool {
         match self {
-            Self::Activation(probe) => probe.lease_guard.is_some(),
+            Self::Activation(probe) => probe.lease_guard.is_some() || probe.spend.is_some(),
             _ => true,
         }
     }
@@ -267,6 +290,8 @@ pub enum AuthorityDecision {
     Activation {
         state: ActivationState,
         obligation: ObligationMutation,
+        /// The run's lease entry, when the record changed its spend ledger.
+        lease: Option<RunLeaseEntry>,
     },
     RunAssignment {
         project_id: String,
@@ -292,8 +317,17 @@ pub enum AuthorityDecision {
 /// Idempotent duplicates must be removed before calling this: the accepted
 /// winner already mutated the index.
 pub fn authority_probe(record: &Record) -> EngineResult<Option<AuthorityProbe>> {
-    if has_activation_marker(record) {
-        return activation_probe(record).map(Some);
+    authority_probe_from(record, ValidatedActivation::decode(record)?)
+}
+
+/// [`authority_probe`] for a record whose activation payload validation
+/// already decoded, so an adapter decodes each payload once per append.
+pub fn authority_probe_from(
+    record: &Record,
+    activation: ValidatedActivation,
+) -> EngineResult<Option<AuthorityProbe>> {
+    if let Some(canonical) = activation.into_for_record(record)? {
+        return activation_probe(record, canonical).map(Some);
     }
 
     // Every lease-backed assignment becomes the lease entry later fences
@@ -310,6 +344,7 @@ pub fn authority_probe(record: &Record) -> EngineResult<Option<AuthorityProbe>> 
                 project_id: record.project_id.clone(),
                 run_id: record.run_id.clone(),
                 lease,
+                spend_cap_micros: crate::run_spend::assignment_cap(record),
             }))),
             None if strict => Err(EngineError::InvalidArgument(
                 "lease-backed run.assigned requires non-empty metadata[lease_id]".to_string(),
@@ -411,13 +446,18 @@ fn assignment_lease(record: &Record) -> EngineResult<Option<RunLeaseEntry>> {
             .unwrap_or_default(),
         grant_request_fingerprint: field(crate::lease_fence::RUN_META_GRANT_REQUEST_FINGERPRINT)
             .unwrap_or_default(),
+        // Spend is carried over from the previous entry by the fold.
+        spend_cap_micros: None,
+        spend_booked_micros: 0,
+        spend_open: Vec::new(),
+        spend_cap_refused: false,
     }))
 }
 
-fn activation_probe(record: &Record) -> EngineResult<AuthorityProbe> {
-    let canonical = from_engine_record(record)
-        .map_err(EngineError::from)?
-        .ok_or_else(|| EngineError::Internal("activation record failed to decode".into()))?;
+fn activation_probe(
+    record: &Record,
+    canonical: activation::ActivationJournalRecord,
+) -> EngineResult<AuthorityProbe> {
     let event = canonical.event.as_ref().ok_or_else(|| {
         EngineError::Activation(ActivationError::InvalidArgument(
             "activation journal event is required".to_string(),
@@ -519,6 +559,7 @@ fn activation_probe(record: &Record) -> EngineResult<AuthorityProbe> {
         }
     };
     let requires_children_settled = matches!(event, Event::Completed(_));
+    let spend = spend_effect(record, event, &activation_id);
     Ok(AuthorityProbe::Activation(ActivationProbe {
         canonical,
         project_id,
@@ -533,7 +574,73 @@ fn activation_probe(record: &Record) -> EngineResult<AuthorityProbe> {
         is_snapshot,
         requires_children_settled,
         lease_guard: ActivationLeaseGuard::from_record(record),
+        spend,
     }))
+}
+
+/// A model call's effect on its run's spend ledger. Only `MODEL` activations
+/// are priced; a `started` record without a reservation is a call on a run
+/// with no cap, or a refused call's record, and changes nothing.
+fn spend_effect(
+    record: &Record,
+    event: &Event,
+    activation_id: &str,
+) -> Option<crate::run_spend::SpendEffect> {
+    use crate::run_spend::{decode_reservation, Settlement, SpendEffect};
+    let model = ActivationKind::Model as i32;
+    let settle = |settlement, usage: Option<&engine_proto::ActivationUsage>| SpendEffect::Settle {
+        activation_id: activation_id.to_string(),
+        settlement,
+        usage: usage.map(crate::run_spend::TokenUsage::from_activation),
+    };
+    match event {
+        Event::Started(value) if value.kind == model => record
+            .metadata
+            .get(crate::run_spend::META_SPEND_RESERVATION)
+            .and_then(|value| decode_reservation(value))
+            .map(|stamp| SpendEffect::Reserve {
+                activation_id: activation_id.to_string(),
+                stamp,
+            }),
+        Event::Completed(value) if value.header.kind == model => {
+            Some(settle(Settlement::Completed, value.usage.as_ref()))
+        }
+        Event::Failed(value)
+            if value.header.kind == model
+                && value.error_code == crate::run_spend::RUN_COST_CAP_ERROR =>
+        {
+            Some(SpendEffect::CapRefused {
+                activation_id: activation_id.to_string(),
+            })
+        }
+        Event::Failed(value) if value.header.kind == model => {
+            let unknown = value.external_outcome_certainty
+                == engine_proto::ActivationExternalOutcomeCertainty::Unknown as i32;
+            let settlement = if unknown {
+                Settlement::UnknownOutcome
+            } else {
+                Settlement::KnownFailure
+            };
+            Some(settle(settlement, value.usage.as_ref()))
+        }
+        Event::UnknownOutcome(value)
+            if value
+                .failure
+                .as_ref()
+                .is_some_and(|failure| failure.header.kind == model) =>
+        {
+            let usage = value
+                .failure
+                .as_ref()
+                .and_then(|failure| failure.usage.as_ref());
+            Some(settle(Settlement::UnknownOutcome, usage))
+        }
+        // A cancelled call may have reached the provider.
+        Event::Cancelled(value) if value.header.kind == model => {
+            Some(settle(Settlement::UnknownOutcome, None))
+        }
+        _ => None,
+    }
 }
 
 pub fn decide_authority(
@@ -576,6 +683,11 @@ pub fn decide_authority(
             let mut lease = probe.lease.clone();
             lease.accepted_offset = Some(accepted_offset.0);
             lease.updated_offset = Some(accepted_offset.0);
+            crate::run_spend::carry_into_assignment(
+                context.lease.as_ref(),
+                &mut lease,
+                probe.spend_cap_micros,
+            );
             Ok(AuthorityDecision::RunAssignment {
                 project_id: probe.project_id.clone(),
                 run_id: probe.run_id.clone(),
@@ -589,7 +701,12 @@ pub fn decide_authority(
                     reason: "run is already terminal".to_string(),
                 });
             }
+            let previous = context.lease.clone();
             let mut lease = decide_lease_transition(probe, context.lease, mode)?;
+            crate::run_spend::carry(previous.as_ref(), &mut lease);
+            if !matches!(probe.transition, LeaseTransition::Renewal { .. }) {
+                crate::run_spend::book_open(&mut lease);
+            }
             lease.updated_offset = Some(accepted_offset.0);
             Ok(AuthorityDecision::RunLease {
                 project_id: probe.project_id.clone(),
@@ -605,6 +722,7 @@ pub fn decide_authority(
                 )?;
             }
             let already_terminal = context.run_terminal_offset.is_some();
+            let previous = context.lease.clone();
             let lease = match &probe.fence {
                 Some(fence) => {
                     if already_terminal && mode == AuthorityMode::Live {
@@ -634,6 +752,8 @@ pub fn decide_authority(
                     .map(|entry| entry.released("terminal")),
             };
             let lease = lease.map(|mut lease| {
+                crate::run_spend::carry(previous.as_ref(), &mut lease);
+                crate::run_spend::book_open(&mut lease);
                 lease.updated_offset = Some(accepted_offset.0);
                 lease
             });
@@ -660,15 +780,24 @@ fn decide_activation(
     // can carry state/outbox mutations just as a newly-started activation can.
     //
     // A guarded write is stale the same way once its lease is released or
-    // replaced. An unindexed run has no entry to compare and keeps gate-only
-    // semantics, and accepted history always folds.
+    // replaced, and when the index has no lease for its run at all: every
+    // lease-backed assignment writes one and none is ever deleted, so the
+    // guard names a grant the journal lost with an unsynced tail. Accepted
+    // history always folds, and an unguarded write keeps gate-only semantics.
     let lease_lost = mode == AuthorityMode::Live
         && probe.lease_guard.as_ref().is_some_and(|guard| {
             context
                 .lease
                 .as_ref()
-                .is_some_and(|entry| !guard.matches(entry))
+                .is_none_or(|entry| !guard.matches(entry))
         });
+    if lease_lost && context.lease.is_none() {
+        tracing::warn!(
+            run_id = %probe.run_id,
+            activation_id = %probe.activation_id,
+            "refused an activation write guarded by a lease the journal has no record of"
+        );
+    }
     if context.run_terminal_offset.is_some() || lease_lost {
         return Err(ActivationError::StaleAuthority {
             activation_id: probe.activation_id.clone(),
@@ -703,6 +832,7 @@ fn decide_activation(
         )?;
     }
 
+    let lease = decide_spend(probe, context.lease, mode)?;
     let prior = context.current;
     let was_obligation = prior
         .as_ref()
@@ -728,7 +858,34 @@ fn decide_activation(
     } else {
         ObligationMutation::None
     };
-    Ok(AuthorityDecision::Activation { state, obligation })
+    Ok(AuthorityDecision::Activation {
+        state,
+        obligation,
+        lease,
+    })
+}
+
+/// Fold a model call's reservation or settlement into the run's ledger.
+/// A run without a lease entry has no ledger to fold into: its assignment
+/// predates the index, and so predates any cap.
+fn decide_spend(
+    probe: &ActivationProbe,
+    lease: Option<RunLeaseEntry>,
+    mode: AuthorityMode,
+) -> EngineResult<Option<RunLeaseEntry>> {
+    let (Some(effect), Some(mut entry)) = (probe.spend.as_ref(), lease) else {
+        return Ok(None);
+    };
+    match crate::run_spend::apply(&mut entry, effect, mode) {
+        Ok(true) => Ok(Some(entry)),
+        Ok(false) => Ok(None),
+        Err(refusal) => Err(EngineError::RunCostCap {
+            run_id: probe.run_id.clone(),
+            cap_micros: refusal.cap_micros,
+            spent_micros: refusal.spent_micros,
+            reservation_micros: refusal.reservation_micros,
+        }),
+    }
 }
 
 fn decide_lease_transition(
@@ -818,7 +975,8 @@ fn entry_from_fence(fence: &LeaseFence) -> RunLeaseEntry {
 ///
 /// Returns the matched entry, or `None` when the run is unindexed and the
 /// gate alone decides. In `Live` mode a released or different lease is a
-/// `LeaseFenceMismatch`; in `TrustedHistory` the fold proceeds as if the
+/// `LeaseFenceMismatch`, and so is a lease the index has no entry for unless
+/// the record is an expiry; in `TrustedHistory` the fold proceeds as if the
 /// fence matched, because the record was already accepted by the journal.
 fn check_fence(
     run_id: &str,
@@ -827,7 +985,32 @@ fn check_fence(
     mode: AuthorityMode,
 ) -> EngineResult<Option<RunLeaseEntry>> {
     let Some(entry) = entry else {
-        return Ok(None);
+        return match mode {
+            // Every lease-backed assignment writes the entry, and entries are
+            // never deleted, so a worker's write fenced by a lease the index
+            // has never seen names a grant the journal no longer holds: one
+            // lost with an unsynced tail. Accepting it would let that worker
+            // finish the run on top of history that is gone. An expiry is
+            // the runtime's own and only takes authority away, so it still
+            // tombstones an unindexed lease, as it always has.
+            AuthorityMode::Live if fence.kind != LeaseFenceKind::LeaseExpiry => {
+                tracing::warn!(
+                    run_id,
+                    lease_id = %fence.lease_id,
+                    worker_id = %fence.worker_id,
+                    "refused a write fenced by a lease the journal has no record of"
+                );
+                Err(EngineError::LeaseFenceMismatch {
+                    run_id: run_id.to_string(),
+                    reason: format!(
+                        "lease {} is not on record for this run; its grant may have been lost",
+                        fence.lease_id
+                    ),
+                })
+            }
+            // Accepted history always folds, as it always has.
+            _ => Ok(None),
+        };
     };
     let mismatch = if entry.released {
         Some(format!(
@@ -970,6 +1153,25 @@ pub fn run_lease_key(project_id: &str, run_id: &str) -> Vec<u8> {
     composite_key(RUN_LEASE_PREFIX, &[project_id, run_id])
 }
 
+/// The prefix every run lease key starts with, for scanning the index.
+pub fn run_lease_prefix() -> &'static [u8] {
+    RUN_LEASE_PREFIX
+}
+
+/// The project and run a [`run_lease_key`] names; `None` for any other key.
+pub fn decode_run_lease_key(key: &[u8]) -> Option<(String, String)> {
+    let mut rest = key.strip_prefix(RUN_LEASE_PREFIX)?;
+    let mut field = || -> Option<String> {
+        let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let value = std::str::from_utf8(rest.get(4..4 + len)?).ok()?.to_string();
+        rest = &rest[4 + len..];
+        Some(value)
+    };
+    let project_id = field()?;
+    let run_id = field()?;
+    rest.is_empty().then_some((project_id, run_id))
+}
+
 pub fn encode_gate_offset(offset: Offset) -> [u8; 8] {
     offset.0.to_be_bytes()
 }
@@ -1047,7 +1249,7 @@ pub fn required_child(state: &ActivationState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lease_fence::{worker_session_hash, LeaseFenceKind};
+    use crate::lease_fence::worker_session_hash;
     use bytes::Bytes;
     use std::collections::HashMap;
 
@@ -1217,7 +1419,7 @@ mod tests {
     }
 
     #[test]
-    fn released_entry_rejects_and_absent_entry_accepts_on_the_gate() {
+    fn released_and_absent_entries_reject_live_and_history_still_folds() {
         let completed = fenced("run.completed", &fence(LeaseFenceKind::PullCompletion), &[]);
         assert!(decide(
             &completed,
@@ -1225,8 +1427,30 @@ mod tests {
             AuthorityMode::Live
         )
         .is_err());
-        let decision = decide(&completed, None, AuthorityMode::Live).unwrap();
+        // No entry: the grant this lease came from is not in the journal,
+        // so it was lost with an unsynced tail.
+        assert!(matches!(
+            decide(&completed, None, AuthorityMode::Live),
+            Err(EngineError::LeaseFenceMismatch { .. })
+        ));
+        // Accepted history folds unindexed runs as it always has, so replay
+        // and followers are unchanged.
+        let decision = decide(&completed, None, AuthorityMode::TrustedHistory).unwrap();
         assert!(terminal_lease(decision).is_none());
+    }
+
+    /// The runtime's own expiry still tombstones a lease the index never
+    /// saw: it only takes authority away, and a sweeper must be able to end
+    /// a run whose assignment predates the index.
+    #[test]
+    fn an_expiry_of_an_unindexed_lease_still_tombstones_it() {
+        let expired = fenced(
+            RUN_LEASE_EXPIRED_EVENT,
+            &fence(LeaseFenceKind::LeaseExpiry),
+            &[],
+        );
+        let lease = terminal_lease(decide(&expired, None, AuthorityMode::Live).unwrap()).unwrap();
+        assert!(lease.released);
     }
 
     #[test]
@@ -1340,7 +1564,7 @@ mod tests {
     }
 
     #[test]
-    fn renewal_extends_forward_only_and_upserts_when_unindexed() {
+    fn renewal_extends_forward_only_and_upserts_unindexed_only_in_history() {
         let renewed = fenced(
             RUN_LEASE_RENEWED_EVENT,
             &fence(LeaseFenceKind::LeaseRenewal),
@@ -1358,8 +1582,10 @@ mod tests {
         );
         assert!(decide(&shorter, Some(entry()), AuthorityMode::Live).is_err());
 
+        // A renewal cannot bring a lost grant back into the index.
+        assert!(decide(&renewed, None, AuthorityMode::Live).is_err());
         let unindexed =
-            terminal_lease(decide(&renewed, None, AuthorityMode::Live).unwrap()).unwrap();
+            terminal_lease(decide(&renewed, None, AuthorityMode::TrustedHistory).unwrap()).unwrap();
         assert_eq!(unindexed.lease_id, "lease-1");
         assert_eq!(unindexed.expires_at_ms, 20_000);
 

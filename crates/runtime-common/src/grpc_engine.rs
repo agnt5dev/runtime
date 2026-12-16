@@ -109,6 +109,7 @@ impl EngineBackend for GrpcEngineBackend {
         let resp = c
             .append(runtime_authored_request(AppendRequest {
                 record: Some(record.to_proto()),
+                durability: 0,
             }))
             .await
             .map_err(grpc_err)?;
@@ -129,6 +130,7 @@ impl EngineBackend for GrpcEngineBackend {
         let resp = c
             .append_batch(runtime_authored_request(AppendBatchRequest {
                 records: records.iter().map(|r| r.to_proto()).collect(),
+                durability: 0,
             }))
             .await
             .map_err(grpc_err)?;
@@ -243,6 +245,7 @@ impl EngineBackend for GrpcEngineBackend {
             .get_run(Request::new(GetRunRequest {
                 project_id: project_id.to_string(),
                 run_id: run_id.to_string(),
+                ..Default::default()
             }))
             .await
             .map_err(grpc_err)?;
@@ -252,6 +255,26 @@ impl EngineBackend for GrpcEngineBackend {
         } else {
             Ok(None)
         }
+    }
+
+    async fn get_run_with_unapplied(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        event_types: Vec<String>,
+    ) -> DataplaneResult<crate::backend::ProjectedRun> {
+        let mut c = self.next_client();
+        let resp = c
+            .get_run(Request::new(GetRunRequest {
+                project_id: project_id.to_string(),
+                run_id: run_id.to_string(),
+                unapplied_event_types: event_types,
+            }))
+            .await
+            .map_err(grpc_err)?;
+        Ok(crate::backend::ProjectedRun::from_response(
+            resp.into_inner(),
+        ))
     }
 
     async fn tail(
@@ -337,6 +360,39 @@ impl EngineBackend for GrpcEngineBackend {
             .await
             .map_err(grpc_err)?;
         Ok(resp.into_inner().new_version)
+    }
+
+    async fn change_instance_state(
+        &self,
+        req: engine_proto::ChangeInstanceStateRequest,
+    ) -> DataplaneResult<engine_proto::ChangeInstanceStateResponse> {
+        let mut c = self.next_client();
+        Ok(c.change_instance_state(runtime_authored_request(req))
+            .await
+            .map_err(grpc_err)?
+            .into_inner())
+    }
+
+    async fn read_instance_state(
+        &self,
+        req: engine_proto::ReadInstanceStateRequest,
+    ) -> DataplaneResult<engine_proto::ReadInstanceStateResponse> {
+        let mut c = self.next_client();
+        Ok(c.read_instance_state(runtime_authored_request(req))
+            .await
+            .map_err(grpc_err)?
+            .into_inner())
+    }
+
+    async fn instance_state_history(
+        &self,
+        req: engine_proto::InstanceStateHistoryRequest,
+    ) -> DataplaneResult<engine_proto::InstanceStateHistoryResponse> {
+        let mut c = self.next_client();
+        Ok(c.instance_state_history(runtime_authored_request(req))
+            .await
+            .map_err(grpc_err)?
+            .into_inner())
     }
 
     async fn query(
